@@ -35,7 +35,8 @@ unusable. The authors and distributors accept no responsibility of any kind for 
   Bağlantı seçimi, bozuk ya da zor oynayan bir bağlantı switch'inin yerine geçer.
 - **Fn + knob** ile LED modları ileri ve geri değişir.
 - Gerçek zamanlı tuş başına RGB ve ek LED efektleri.
-- Kabloda düşük gecikme: tuş raporu hazırlanır hazırlanmaz USB'ye gider (ortalama ~0.15 ms).
+- Kabloda düşük gecikme: debounce beklemeden, tuşun ilk değişikliğinde rapor hazırlanır. Ayrıntı için
+  aşağıdaki "Gecikme" bölümüne bakın.
 - 2.4G düzeltmeleri: alıcıdan gelen veriler artık kaybolmuyor (radyo kesmesi önceliklendirildi, yapışık
   paketler ayrıştırılıyor). Tuş raporları radyoya beklemeden veriliyor. Ayarlar, müzik ve Claude sayfası 2.4G'de de çalışıyor.
 - Güvenlik: kablodan stock'a dönüş yolu korunur. Knob ile ve PCB'deki iki halkayla acil mod.
@@ -139,6 +140,23 @@ Hiçbir cihaza dokunmaz. Aynı kaynaklar v76 yamasının ürettiği imajı bireb
 
 Yeni bir yama dosyası: `python3 installer/fwpatch.py make firmware/stock-v1.10.bin YENİ.bin firmware/YENİ.qpatch`
 
+## Gecikme
+
+Klavye USB'ye 12 Mbit/s (full speed) ile bağlanır ve bilgisayar onu **1000 Hz**, yani her 1 ms'de bir sorgular.
+Bu, çipin USB bağlantısının sınırıdır; hiçbir firmware bunu aşamaz. Kablodaki toplam gecikme üç parçadan oluşur
+(en iyi / ortalama / en kötü, ölçümler 8000'den fazla tuş basışından):
+
+| Adım | Süre |
+|---|---|
+| Tarama: klavye tuşlara ~0.25 ms'de bir bakar | 0 / ~0.13 / 0.25 ms |
+| Firmware: ilk değişiklikten rapor hazır olana kadar (ölçülen) | 0.11 / 0.16 / 0.87 ms |
+| USB: bilgisayarın bir sonraki 1 ms'lik sorgusunu bekleme | 0 / ~0.5 / 1 ms |
+| **Toplam** | **~0.1 / ~0.8 / ~2.1 ms** |
+
+Ekrandaki ve aulad'daki "gecikme testi" yalnızca ikinci satırı ölçer, yani klavyenin kendi içindeki süreyi.
+Bilgisayara ulaşma süresi bunun üzerine eklenir. Stock firmware debounce için birkaç tarama bekler; Quill'in
+kazancı ilk iki satırdadır.
+
 ## Lisans
 
 Bu projenin kodu **MIT** lisanslıdır ([LICENSE](LICENSE)). Lisans AULA'nın stock firmware'ini kapsamaz; o bu depoda
@@ -150,6 +168,6 @@ AULA, AULA'nın ticari markasıdır. Bu proje AULA ile bağlantılı değildir v
 ## Bilinen sınırlar
 
 - 2.4G kabloya yetişemez; seri hat, radyo modülü ve alıcı ek gecikme ekler. Kapak fotoğrafı 2.4G'de 8–9 sn sürer.
-- Gecikme testi yalnızca kabloda çalışır.
+- aulad'ın gecikme testi yalnızca kabloda çalışır (ekrandaki gecikme sayfası 2.4G'de de çalışır).
 - Her flaşta klavyenin ayar sayfası (bağlantı seçimi dahil) varsayılana döner.
 - Bluetooth yolu ayrıca test edilmedi.
