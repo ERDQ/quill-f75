@@ -1,0 +1,11 @@
+[Unit]
+Description=Aula F75 Max daemon (custom firmware): keyboard state and commands over $XDG_RUNTIME_DIR/aulad.sock
+Documentation=https://github.com/ERDQ/quill-f75
+
+[Service]
+ExecStart=%h/.local/bin/aulad daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,6 @@
+# Quill F75 / AULA F75 Max: let the logged-in user talk to the keyboard and the 2.4G receiver (aulad, GUI).
+# Install: sudo cp udev/60-quill-f75.rules /etc/udev/rules.d/ && sudo udevadm control --reload && replug
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="800a", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="024f", TAG+="uaccess"
+# emergency mode (ROM, no hidraw node): the installer uses it through pyusb
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="7140", TAG+="uaccess"

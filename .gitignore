@@ -1,0 +1,8 @@
+aulad/target/
+firmware/src/fx.elf
+firmware/src/fx.bin
+firmware/src/hooks.c
+__pycache__/
+*.pyc
+# AULA's stock firmware and every image built from it stay out of the repository (see README)
+firmware/*.bin

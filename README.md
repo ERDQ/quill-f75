@@ -1,0 +1,149 @@
+# Quill F75
+
+AULA F75 Max klavyesi için özel yazılım (firmware), Linux servisi (`aulad`), basit bir ayar penceresi
+ve kurulum betiği.
+
+> **Bu proje Claude Opus 5.5 ile yapıldı.** Firmware analizi, yamalar, aulad, kurulum betiği ve bu belgeler
+> Anthropic'in Claude Opus 5.5 modeliyle birlikte geliştirildi.
+
+---
+
+## ⚠️ Sorumluluk reddi / Disclaimer
+
+**Bu yazılım resmi değildir; AULA ya da klavyenin üreticisiyle hiçbir bağı yoktur.**
+
+Klavyenin yazılımını değiştirmek garantiyi bozabilir ve klavyeyi kullanılamaz hale getirebilir.
+Bu yazılımı yazanlar ve dağıtanlar; klavyenin, bilgisayarın ya da verilerin başına gelebilecek
+**hiçbir şeyden hiçbir şekilde sorumluluk kabul etmez.** Bütün risk tamamen size aittir.
+Kurulum betiği başlamadan önce bunu onaylamanızı ister.
+
+Bir şey ters giderse klavye neredeyse her zaman kurtarılabilir: **[docs/KURTARMA.md](docs/KURTARMA.md)**.
+
+*This is unofficial software with no relation to AULA. Flashing can void the warranty and can leave the keyboard
+unusable. The authors and distributors accept no responsibility of any kind for any damage. Use at your own risk.*
+
+---
+
+## Ne yapıyor
+
+**Firmware (klavyenin içinde, stock v1.10'un üzerine yama)**
+
+- Ekran: saat (bilgisayardan ayarlanır), çalan şarkı (kapak, ad, sanatçı, ilerleme), Claude Code
+  kullanım limitleri sayfası. Ana ekranda knob ile sayfalar arasında gezilir.
+- Ekrandaki Ayarlar menüsü: debounce (anında dahil), SOCD, rapid trigger, müzik modu
+  (arka ışık kapağın rengini alır), **bağlantı seçimi** (Switch / Kablo / Bluetooth / 2.4G).
+  Bağlantı seçimi, bozuk ya da zor oynayan bir bağlantı switch'inin yerine geçer.
+- **Fn + knob** ile LED modları ileri ve geri değişir.
+- Gerçek zamanlı tuş başına RGB ve ek LED efektleri.
+- Kabloda düşük gecikme: tuş raporu hazırlanır hazırlanmaz USB'ye gider (ortalama ~0.15 ms).
+- 2.4G düzeltmeleri: alıcıdan gelen veriler artık kaybolmuyor (radyo kesmesi önceliklendirildi, yapışık
+  paketler ayrıştırılıyor). Tuş raporları radyoya beklemeden veriliyor. Ayarlar, müzik ve Claude sayfası 2.4G'de de çalışıyor.
+- Güvenlik: kablodan stock'a dönüş yolu korunur. Knob ile ve PCB'deki iki halkayla acil mod.
+
+**aulad (Linux servisi, Rust)**: klavyeyle kablodan ya da 2.4G alıcısı üzerinden konuşur. Saat ve Claude
+kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve değiştirir, gecikmeyi ölçer.
+`$XDG_RUNTIME_DIR/aulad.sock` üzerinden JSON satırları kabul eder.
+
+**gui/quill_gui.py**: Quickshell kullanmayanlar için aulad ayar penceresi.
+
+## Klasörler
+
+| Klasör | İçerik |
+|---|---|
+| `firmware/quill-f75-v76.qpatch` | Quill v76 yaması: yalnızca bizim baytlarımız, AULA kodu içermez |
+| `firmware/src/` | Firmware kaynakları, `make_image.py`, font üreticisi `mkfont.py` |
+| `installer/quill_install.py` | Kurulum betiği (stock klavyeler için) |
+| `installer/fwpatch.py` | Stock'u güncelleyiciden çıkarır, yamayı uygular |
+| `aulad/` | Servis kaynakları (Rust) |
+| `gui/quill_gui.py` | Ayar penceresi (Tk) |
+| `extras/` | Müzik köprüsü (MPRIS), Claude Code durum satırı betiği |
+| `udev/`, `systemd/` | Erişim kuralı, servis dosyası |
+| `docs/KURTARMA.md` | Acil mod ve kurtarma kılavuzu |
+
+## Kurulum
+
+Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyusb`.
+
+0. **Stock yazılımı edinin.** Bu depoda AULA'nın kodu yoktur. AULA'nın sitesinden F75 Max yazılım
+   güncelleyicisini (`F75MAX firmware.exe`, Windows) indirin. Çalıştırmanız gerekmez; betik içindeki
+   v1.10 imajını kendisi çıkarır ve sha256 ile doğrular. Topluluğun Fn/Ctrl düzeltmeli güncelleyicisi de olur;
+   betik o iki baytı geri alır. Bunu yalnızca bir kez yapmanız yeterli:
+
+   ```
+   sudo python3 installer/quill_install.py --from "F75MAX firmware.exe"
+   ```
+
+   Stock imaj `firmware/stock-v1.10.bin` olarak saklanır. Quill imajı her seferinde bu dosya ve
+   `firmware/quill-f75-v76.qpatch` yamasından üretilip doğrulanır.
+
+1. Klavyenin bağlantı switch'ini **kablo** konumuna alın ve klavyeyi USB kabloyla bağlayın.
+2. Firmware'i yükleyin:
+
+   ```
+   sudo python3 installer/quill_install.py
+   ```
+
+   Betik uyarıyı gösterir ve `KABUL EDIYORUM` yazmanızı ister. Klavyeyi bulur, yazılımı yazıp doğrular.
+   Ardından klavyede bir tuşa basmanızı ister. 2 dakika içinde tuş basışı gelmezse stock yazılımı geri yükler.
+
+   - Stock'a dönmek için: `sudo python3 installer/quill_install.py --stock`
+   - Klavye acil moddaysa: `sudo python3 installer/quill_install.py --rescue` ([docs/KURTARMA.md](docs/KURTARMA.md))
+
+3. Klavyeye kullanıcı olarak erişmek için (aulad ve ayar penceresi):
+
+   ```
+   sudo cp udev/60-quill-f75.rules /etc/udev/rules.d/
+   sudo udevadm control --reload
+   ```
+
+   Sonra klavyeyi ve alıcıyı çıkarıp yeniden takın.
+
+4. aulad'ı derleyin ve kurun (Rust gerekir):
+
+   ```
+   cd aulad && cargo build --release
+   install -Dm755 target/release/aulad ~/.local/bin/aulad
+   install -Dm644 ../systemd/aulad.service ~/.config/systemd/user/aulad.service
+   systemctl --user enable --now aulad
+   ```
+
+5. Ayar penceresi (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`):
+
+   ```
+   python3 gui/quill_gui.py
+   ```
+
+6. İsteğe bağlı:
+   - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`
+   - Claude Code sayfası: `extras/claude-statusline.sh` dosyasını Claude Code'un `statusLine` komutu
+     olarak ayarlayın (`jq` gerekir). Betik limitleri aulad'a bırakır.
+
+## Firmware'i kaynaktan derlemek
+
+`arm-none-eabi-gcc` gerekir:
+
+```
+cd firmware/src
+python3 make_image.py --out ../quill-f75-custom.bin
+```
+
+`make_image.py` yalnızca `firmware/stock-v1.10.bin` dosyasını okur (önce 0. adım) ve yeni bir dosya yazar.
+Hiçbir cihaza dokunmaz. Aynı kaynaklar v76 yamasının ürettiği imajı birebir üretir. Fontu yeniden üretmek için
+`python3 mkfont.py ui_font.h` (Pillow ve Inter fontu gerekir).
+
+Yeni bir yama dosyası: `python3 installer/fwpatch.py make firmware/stock-v1.10.bin YENİ.bin firmware/YENİ.qpatch`
+
+## Lisans
+
+Bu projenin kodu **MIT** lisanslıdır ([LICENSE](LICENSE)). Lisans AULA'nın stock firmware'ini kapsamaz; o bu depoda
+yer almaz ve her kullanıcı AULA'nın güncelleyicisinden kendisi edinir. Ekran fontu
+[Inter](https://rsms.me/inter)'den üretilmiştir (SIL Open Font License 1.1).
+
+AULA, AULA'nın ticari markasıdır. Bu proje AULA ile bağlantılı değildir ve AULA tarafından onaylanmamıştır.
+
+## Bilinen sınırlar
+
+- 2.4G kabloya yetişemez; seri hat, radyo modülü ve alıcı ek gecikme ekler. Kapak fotoğrafı 2.4G'de 8–9 sn sürer.
+- Gecikme testi yalnızca kabloda çalışır.
+- Her flaşta klavyenin ayar sayfası (bağlantı seçimi dahil) varsayılana döner.
+- Bluetooth yolu ayrıca test edilmedi.
