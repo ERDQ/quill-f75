@@ -64,13 +64,19 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 
 Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyusb`.
 
-0. **Stock yazılımı edinin.** Bu depoda AULA'nın kodu yoktur. AULA'nın sitesinden F75 Max yazılım
-   güncelleyicisini (`F75MAX firmware.exe`, Windows) indirin. Çalıştırmanız gerekmez; betik içindeki
-   v1.10 imajını kendisi çıkarır ve sha256 ile doğrular. Topluluğun Fn/Ctrl düzeltmeli güncelleyicisi de olur;
-   betik o iki baytı geri alır. Bunu yalnızca bir kez yapmanız yeterli:
+0. **Stock yazılımı edinin.** Bu depoda AULA'nın kodu yoktur. Stock v1.10 imajı AULA'nın Windows firmware
+   güncelleyicisinin içinde gömülüdür. Bu güncelleyici AULA'nın sitesinde herkese açık listelenmiyor (sitede yalnızca sürücü var).
+   Edinmenin iki yolu var:
+   - topluluğun Fn/Ctrl düzeltmeli güncelleyicisi:
+     [marcoantonio-cyber/AULA-F75-Max-Firmware-Fix---Space-Fn-Ctrl](https://github.com/marcoantonio-cyber/AULA-F75-Max-Firmware-Fix---Space-Fn-Ctrl)
+     içindeki `F75MAX-Fixed-Firmware-Fn_Ctrl.exe`. Betik, o yamanın değiştirdiği iki baytı geri alır;
+   - AULA destekten (support@aulakeyboard.com) istenen resmi `F75MAX firmware.exe`.
+
+   `.exe` dosyasını çalıştırmanız gerekmez, Windows da gerekmez. Betik içindeki imajı kendisi çıkarır ve sha256 ile
+   doğrular; yanlış bir dosya verilirse hiçbir şey yapmaz. Bunu yalnızca bir kez yapmanız yeterli:
 
    ```
-   sudo python3 installer/quill_install.py --from "F75MAX firmware.exe"
+   sudo python3 installer/quill_install.py --from F75MAX-Fixed-Firmware-Fn_Ctrl.exe
    ```
 
    Stock imaj `firmware/stock-v1.10.bin` olarak saklanır. Quill imajı her seferinde bu dosya ve

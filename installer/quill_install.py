@@ -77,9 +77,9 @@ def load(entry):
         die(str(e))
     except OSError:
         if entry is STOCK:
-            die('stock v1.10 imajı yok. AULA\'nın F75 Max yazılım güncelleyicisini ("F75MAX firmware.exe") indirip\n'
-                '       bir kez şöyle çalıştırın / no stock image yet, give AULA\'s updater once:\n'
-                '       sudo python3 installer/quill_install.py --from "F75MAX firmware.exe"')
+            die('stock v1.10 imajı yok / no stock image yet. README.md, adım 0: F75 Max firmware güncelleyicisini\n'
+                '       (.exe) bir kez verin / give the F75 Max firmware updater once:\n'
+                '       sudo python3 installer/quill_install.py --from F75MAX-Fixed-Firmware-Fn_Ctrl.exe')
         die('%s bulunamadı / not found' % path)
     if hashlib.sha256(img).hexdigest() != sha:
         die('%s bozuk (sha256 tutmuyor) / corrupt (sha256 mismatch)' % name)
