@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
--------------------------------------------------------------------------------
-Scope: this license covers the code and files written for this project. It does
-not cover AULA's stock firmware, which is not part of this repository and which
-users obtain themselves from AULA's firmware updater. The screen font in
-firmware/src/ui_font.h is rasterised from Inter (https://rsms.me/inter), which
-is licensed under the SIL Open Font License 1.1.
