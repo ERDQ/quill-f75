@@ -58,6 +58,7 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 | `aulad/` | Servis kaynakları (Rust) |
 | `gui/quill_gui.py` | Ayar penceresi (Tk) |
 | `extras/` | Müzik köprüsü (MPRIS), Claude Code durum satırı betiği |
+| `kmod/` | İsteğe bağlı: 2/4/8 kHz USB sorgu modülü (Linux çekirdek modülü, GPL-2.0) |
 | `udev/`, `systemd/` | Erişim kuralı, servis dosyası |
 | `docs/KURTARMA.md` | Acil mod ve kurtarma kılavuzu |
 
@@ -157,9 +158,35 @@ Ekrandaki ve aulad'daki "gecikme testi" yalnızca ikinci satırı ölçer, yani 
 Bilgisayara ulaşma süresi bunun üzerine eklenir. Stock firmware debounce için birkaç tarama bekler; Quill'in
 kazancı ilk iki satırdadır.
 
+## 1000 Hz'in üstü: `kmod/` (deneysel)
+
+Klavye USB'ye 12 Mbit/s ile bağlanır; USB standardı bu cihazları en fazla 1000 Hz sorgulatır. Linux'un xHCI sürücüsü
+de sorgu aralığını en az 1 ms'ye sabitler. `kmod/f75_poll.c` küçük bir çekirdek modülüdür ve yalnızca F75 Max'in
+(`0c45:800a`) tuş endpoint'lerinin (0x81, 0x82) aralığını düşürür; başka hiçbir cihaza dokunmaz. Ayrıca Linux'ta bu
+durumda ortaya çıkan bir hesap hatasını da düzeltir (aralık 0'a yuvarlanıyor, `can't resubmit intr, status -22`).
+
+```
+sudo kmod/install.sh 8000      # 2000, 4000 ya da 8000; DKMS ile kurulur, açılışta ve her takışta geçerli
+sudo kmod/install.sh --remove  # kaldırır, klavye hemen 1000 Hz'e döner
+```
+
+DKMS ve çekirdek başlıkları gerekir (Arch: `pacman -S dkms linux-headers`). Yalnızca x86-64.
+
+**Standart dışıdır, USB denetleyicinize bağlıdır.** Intel 600 serisi denetleyicide 2, 4 ve 8 kHz usbmon ile ölçüldü:
+raporlar 500, 250 ve 125 µs'lik ızgaraya düşüyor, hata yok. Başka denetleyiciler kabul etmeyebilir. Kontrol:
+
+```
+sudo cat /sys/kernel/debug/usb/xhci/*/devices/*/ep-context | grep "Type Int"
+```
+
+Tuş takılırsa ya da `dmesg`'de klavye sürekli `reset` oluyorsa `--remove` çalıştırın. 8 kHz'de USB beklemesi
+ortalama ~0.06 ms'ye iner (1 kHz'de 0.5 ms); klavye tuşları ~0.25 ms'de bir taradığı için 8 kHz'in 4 kHz'e
+ek kazancı küçüktür.
+
 ## Lisans
 
-Bu projenin kodu **MIT** lisanslıdır ([LICENSE](LICENSE)). Lisans AULA'nın stock firmware'ini kapsamaz; o bu depoda
+Bu projenin kodu **MIT** lisanslıdır ([LICENSE](LICENSE)); yalnızca `kmod/` içindeki çekirdek modülü, Linux çekirdeği
+gereği **GPL-2.0**'dır. Lisans AULA'nın stock firmware'ini kapsamaz; o bu depoda
 yer almaz ve her kullanıcı AULA'nın güncelleyicisinden kendisi edinir. Ekran fontu
 [Inter](https://rsms.me/inter)'den üretilmiştir (SIL Open Font License 1.1).
 
