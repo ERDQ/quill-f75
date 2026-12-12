@@ -1,20 +1,32 @@
-//! The window: status, lighting, custom modes, keyboard settings, performance and app settings.
+//! The window: a sidebar of sections (Overview, Lighting, Custom effects, Typing, Performance, Settings) and grouped
+//! setting cards, laid out like F75 Studio's settings window.
 
 use crate::backend::{Backend, Tag};
-use crate::text::{self, Lang};
-use eframe::egui::{self, Color32, RichText};
+use crate::preview::{self, Preview};
+use crate::text;
+use crate::theme::{self, Icon, Kind, Toggle};
+use eframe::egui::{self, vec2, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, ThemePreference, Ui};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Status,
+    Overview,
     Lighting,
-    Custom,
-    Keyboard,
+    Effects,
+    Typing,
     Performance,
-    App,
+    Settings,
 }
+
+const PAGES: [(Page, &str, Icon); 6] = [
+    (Page::Overview, "Overview", Icon::Overview),
+    (Page::Lighting, "Lighting", Icon::Lighting),
+    (Page::Effects, "Custom effects", Icon::Effects),
+    (Page::Typing, "Typing", Icon::Keyboard),
+    (Page::Performance, "Performance", Icon::Performance),
+    (Page::Settings, "Settings", Icon::Settings),
+];
 
 enum Confirm {
     Connection(String),
@@ -23,20 +35,11 @@ enum Confirm {
     ScanOnPlug(String),
 }
 
-/// one custom mode slot being edited (aulad's JSON, fx_custom.c)
+/// one custom effect slot being edited (aulad's JSON, fx_custom.c)
 #[derive(Clone, PartialEq)]
 struct Draft {
-    pattern: usize,
-    colour: usize,
-    speed: u8,
-    scale: u8,
-    floor: u8,
-    reverse: bool,
-    mirror_x: bool,
-    mirror_y: bool,
-    invert: bool,
+    mode: preview::Mode,
     keys: usize,
-    palette: [[u8; 3]; 4],
     name: String,
 }
 
@@ -47,16 +50,22 @@ fn hex_rgb(s: &str) -> Option<[u8; 3]> {
 fn rgb_hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
-fn pos(list: &[(&str, &str, &str)], v: &Value) -> usize {
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+fn pos(list: &[(&str, &str)], v: &Value) -> usize {
     v.as_str().and_then(|s| list.iter().position(|x| x.0 == s)).unwrap_or(0)
 }
 
 impl Draft {
     fn new() -> Draft {
         Draft {
-            pattern: 0, colour: 0, speed: 64, scale: 64, floor: 0,
-            reverse: false, mirror_x: false, mirror_y: false, invert: false, keys: 0,
-            palette: [[0xff, 0, 0], [0xff, 0xff, 0], [0, 0xff, 0x88], [0, 0x44, 0xff]],
+            mode: preview::Mode {
+                pattern: 6, colour: 0, speed: 64, scale: 64, floor: 0,
+                reverse: false, mirror_x: false, mirror_y: false, invert: false,
+                palette: [[0xff, 0x2d, 0x55], [0xff, 0x9f, 0x0a], [0x30, 0xd1, 0x58], [0x0a, 0x84, 0xff]],
+            },
+            keys: 0,
             name: String::new(),
         }
     }
@@ -65,32 +74,34 @@ impl Draft {
         if !d.is_object() {
             return x;
         }
-        x.pattern = pos(&text::PATTERNS, &d["pattern"]);
-        x.colour = pos(&text::COLOURS, &d["colour"]);
-        x.keys = pos(&text::REACTIONS, &d["keys"]);
+        let m = &mut x.mode;
+        m.pattern = pos(&text::PATTERNS, &d["pattern"]);
+        m.colour = pos(&text::COLOURS, &d["colour"]);
         let n = |k: &str, def: u8| d[k].as_u64().map(|v| v.min(255) as u8).unwrap_or(def);
-        x.speed = n("speed", 64).max(1);
-        x.scale = n("scale", 64).max(1);
-        x.floor = n("floor", 0);
+        m.speed = n("speed", 64).max(1);
+        m.scale = n("scale", 64).max(1);
+        m.floor = n("floor", 0);
         let b = |k: &str| d[k].as_bool().unwrap_or(false);
-        (x.reverse, x.mirror_x, x.mirror_y, x.invert) = (b("reverse"), b("mirror_x"), b("mirror_y"), b("invert"));
+        (m.reverse, m.mirror_x, m.mirror_y, m.invert) = (b("reverse"), b("mirror_x"), b("mirror_y"), b("invert"));
         if let Some(p) = d["palette"].as_array() {
             for (i, c) in p.iter().take(4).enumerate() {
                 if let Some(c) = c.as_str().and_then(hex_rgb) {
-                    x.palette[i] = c;
+                    m.palette[i] = c;
                 }
             }
         }
+        x.keys = pos(&text::REACTIONS, &d["keys"]);
         x.name = d["name"].as_str().unwrap_or("").to_string();
         x
     }
     fn to_json(&self) -> Value {
+        let m = &self.mode;
         json!({
-            "pattern": text::PATTERNS[self.pattern].0, "colour": text::COLOURS[self.colour].0,
-            "speed": self.speed, "scale": self.scale, "floor": self.floor,
-            "reverse": self.reverse, "mirror_x": self.mirror_x, "mirror_y": self.mirror_y, "invert": self.invert,
+            "pattern": text::PATTERNS[m.pattern].0, "colour": text::COLOURS[m.colour].0,
+            "speed": m.speed, "scale": m.scale, "floor": m.floor,
+            "reverse": m.reverse, "mirror_x": m.mirror_x, "mirror_y": m.mirror_y, "invert": m.invert,
             "keys": text::REACTIONS[self.keys].0,
-            "palette": self.palette.iter().map(|c| rgb_hex(*c)).collect::<Vec<_>>(),
+            "palette": m.palette.iter().map(|c| rgb_hex(*c)).collect::<Vec<_>>(),
             "name": self.name,
         })
     }
@@ -99,8 +110,6 @@ impl Draft {
 pub struct App {
     be: Backend,
     page: Page,
-    lang: Lang,
-    lang_set: bool, // chosen in the window (prefs), else the keyboard's language
 
     info: Value,
     status: Value,
@@ -108,6 +117,7 @@ pub struct App {
     modes: Value,
     cpu: Value,
     prefs: Value,
+    theme_set: Option<String>,
 
     t_info: Instant,
     t_status: Instant,
@@ -116,24 +126,28 @@ pub struct App {
     t_cpu: Instant,
     quiet_until: Instant, // after a settings change: polls do not move the sliders back
 
-    // local copies of values being dragged
+    // local copies of values being dragged or typed
     debounce: u8,
     brightness: u8,
     speed: u8,
-    rgb: [u8; 3],
-    rgb_loaded: bool,
+    colour: [u8; 3],
+    colour_loaded: bool,
+    hex: String,
 
     slot: u8,
     draft: Draft,
     draft_of: Option<(u8, Value)>, // which slot / saved data the draft was loaded from
+    preview: Preview,
 
     cpu_live: bool,
+    daemon_outdated: bool,
     confirm: Option<Confirm>,
     note: Option<(String, bool, Instant)>, // message, error, when
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, page: Option<&str>) -> App {
+        theme::install(&cc.egui_ctx);
         let mut be = Backend::start(cc.egui_ctx.clone());
         be.send(Tag::Info, Value::Null);
         be.send(Tag::Prefs, json!({"cmd": "prefs"}));
@@ -142,25 +156,19 @@ impl App {
             be,
             page: match page {
                 Some("lighting") => Page::Lighting,
-                Some("custom") => Page::Custom,
-                Some("keyboard") => Page::Keyboard,
+                Some("custom" | "effects") => Page::Effects,
+                Some("keyboard" | "typing") => Page::Typing,
                 Some("performance") => Page::Performance,
-                Some("app") => Page::App,
-                _ => Page::Status,
+                Some("app" | "settings") => Page::Settings,
+                _ => Page::Overview,
             },
-            lang: if std::env::var("LANG").unwrap_or_default().starts_with("tr") { Lang::Tr } else { Lang::En },
-            lang_set: false,
             info: Value::Null, status: Value::Null, settings: Value::Null, modes: Value::Null, cpu: Value::Null,
-            prefs: Value::Null,
+            prefs: Value::Null, theme_set: None,
             t_info: Instant::now(), t_status: past, t_settings: past, t_modes: past, t_cpu: past, quiet_until: past,
-            debounce: 1, brightness: 0, speed: 0, rgb: [0xff, 0xff, 0xff], rgb_loaded: false,
-            slot: 0, draft: Draft::new(), draft_of: None,
-            cpu_live: true, confirm: None, note: None,
+            debounce: 1, brightness: 0, speed: 0, colour: [0xff, 0xff, 0xff], colour_loaded: false, hex: "#ffffff".into(),
+            slot: 0, draft: Draft::new(), draft_of: None, preview: Preview::new(),
+            cpu_live: true, daemon_outdated: false, confirm: None, note: None,
         }
-    }
-
-    fn t<'a>(&self, tr: &'a str, en: &'a str) -> &'a str {
-        self.lang.t(tr, en)
     }
 
     fn flashing(&self) -> bool {
@@ -185,6 +193,12 @@ impl App {
         self.be.send(Tag::SettingsSet, json!({"cmd": "settings", "set": set}));
     }
 
+    fn set_colour(&mut self, c: [u8; 3]) {
+        self.colour = c;
+        self.hex = rgb_hex(c);
+        self.be.send(Tag::Colour, json!({"cmd": "color", "hex": rgb_hex(c)}));
+    }
+
     // ------------------------------------------------------------------ timers and replies
 
     fn poll(&mut self) {
@@ -201,7 +215,7 @@ impl App {
             self.t_status = now;
         }
         let up = self.cable() || self.radio();
-        let fast = matches!(self.page, Page::Keyboard | Page::Performance | Page::Lighting | Page::Status);
+        let fast = matches!(self.page, Page::Typing | Page::Performance | Page::Lighting | Page::Overview);
         // over the radio every read is a round trip through the receiver: slower there
         let every = if fast && !self.radio() { Duration::from_millis(1200) } else { Duration::from_secs(5) };
         if up && now.duration_since(self.t_settings) > every && now > self.quiet_until {
@@ -209,7 +223,7 @@ impl App {
             self.t_settings = now;
         }
         if self.cable() && (self.modes.is_null() || now.duration_since(self.t_modes) > Duration::from_secs(30)) {
-            self.be.send(Tag::Modes, json!({"cmd": "modes", "lang": self.lang.code()}));
+            self.be.send(Tag::Modes, json!({"cmd": "modes", "lang": "en"}));
             self.t_modes = now;
         }
         if self.cable() && self.page == Page::Performance && self.cpu_live && now.duration_since(self.t_cpu) > Duration::from_secs(1) {
@@ -220,6 +234,9 @@ impl App {
 
     fn take(&mut self) {
         for (tag, v) in self.be.results() {
+            if v["daemon_outdated"].as_bool() == Some(true) {
+                self.daemon_outdated = true;
+            }
             let ok = v["ok"].as_bool().unwrap_or(true) && v["connected"] != json!(false);
             let error = v["error"].as_str().map(str::to_string);
             match tag {
@@ -231,21 +248,18 @@ impl App {
                         self.modes = Value::Null;
                         self.cpu = Value::Null;
                     }
+                    self.daemon_outdated = v["daemon_outdated"].as_bool().unwrap_or(false);
                     self.info = v;
                 }
                 Tag::Status => {
                     if !v["connected"].as_bool().unwrap_or(false) {
                         self.modes = Value::Null; // read again on the next plug-in (a flash empties the slots)
                     }
-                    if !self.rgb_loaded {
+                    if !self.colour_loaded {
                         if let Some(c) = v["colour_hex"].as_str().and_then(hex_rgb) {
-                            self.rgb = c;
-                            self.rgb_loaded = true;
-                        }
-                    }
-                    if !self.lang_set {
-                        if let Some(l) = v["language"].as_str() {
-                            self.lang = if l == "tr" { Lang::Tr } else { Lang::En };
+                            self.colour = c;
+                            self.hex = rgb_hex(c);
+                            self.colour_loaded = true;
                         }
                     }
                     self.status = v;
@@ -258,29 +272,26 @@ impl App {
                             self.speed = v["speed"].as_u64().unwrap_or(0) as u8;
                             self.settings = v;
                         }
+                        if tag == Tag::SettingsSet {
+                            self.say("Saved to the keyboard", false);
+                        }
                     } else if tag == Tag::Settings {
                         self.settings = v;
                     } else {
-                        let m = format!("{}: {}", self.t("Ayar değişmedi", "Setting not changed"), error.unwrap_or_default());
-                        self.say(m, true);
+                        self.say(format!("Setting not changed: {}", error.unwrap_or_default()), true);
                     }
                 }
                 Tag::Modes => {
                     if v["modes"].is_array() {
                         self.modes = v;
                         if let Some(r) = self.modes["restored"].as_array().filter(|r| !r.is_empty()) {
-                            let m = format!("{} {}", r.len(), self.t("özel mod yedekten geri yüklendi", "custom modes restored from the backup"));
-                            self.say(m, false);
+                            self.say(format!("{} custom effects restored from the backup", r.len()), false);
                         }
                     }
                 }
                 Tag::Cpu | Tag::CpuReset => self.cpu = v,
                 Tag::Prefs | Tag::PrefsSet => {
                     if ok {
-                        if let Some(l) = v["language"].as_str() {
-                            self.lang = if l == "tr" { Lang::Tr } else { Lang::En };
-                            self.lang_set = true;
-                        }
                         self.prefs = v;
                     } else {
                         self.say(error.unwrap_or_default(), true);
@@ -288,581 +299,882 @@ impl App {
                 }
                 Tag::Select | Tag::Colour | Tag::Clock => {
                     let what = match tag {
-                        Tag::Select => self.t("Mod değişti", "Mode changed"),
-                        Tag::Colour => self.t("Renk gönderildi", "Colour sent"),
-                        _ => self.t("Saat eşitlendi", "Clock set"),
+                        Tag::Select => "Lighting effect changed",
+                        Tag::Colour => "Colour sent to the keyboard",
+                        _ => "Keyboard clock set to this computer's time",
                     };
                     if ok {
                         self.say(what, false);
                     } else {
-                        let m = format!("{}: {}", self.t("Olmadı", "Failed"), error.unwrap_or_else(|| self.t("klavye cevap vermedi", "no answer").into()));
-                        self.say(m, true);
+                        self.say(format!("That didn't work: {}", error.unwrap_or_else(|| "the keyboard did not answer".into())), true);
                     }
                     self.t_status = Instant::now() - Duration::from_secs(1);
                 }
                 Tag::CustomSet(_) | Tag::CustomDelete(_) | Tag::CustomRestore => {
                     if ok {
-                        self.say(self.t("Özel modlar kaydedildi", "Custom modes saved").to_string(), false);
+                        self.say(if matches!(tag, Tag::CustomDelete(_)) { "Slot cleared" } else { "Custom effects saved" }, false);
                     } else {
-                        let m = format!("{}: {}", self.t("Kaydedilemedi", "Not saved"), error.unwrap_or_default());
-                        self.say(m, true);
+                        self.say(format!("Not saved: {}", error.unwrap_or_default()), true);
                     }
                     self.draft_of = None;
-                    self.be.send(Tag::Modes, json!({"cmd": "modes", "lang": self.lang.code()}));
+                    self.be.send(Tag::Modes, json!({"cmd": "modes", "lang": "en"}));
                     self.t_modes = Instant::now();
                 }
             }
         }
     }
 
-    // ------------------------------------------------------------------ pages
+    // ------------------------------------------------------------------ frame
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Quill F75");
-            let (txt, col) = if self.flashing() {
-                (self.t("firmware yazılıyor", "firmware being flashed"), Color32::from_rgb(0xd0, 0x40, 0x30))
-            } else if self.cable() {
-                (self.t("kabloda", "on the cable"), Color32::from_rgb(0x30, 0xa0, 0x50))
-            } else if self.radio() {
-                (self.t("2.4G alıcı üzerinden", "through the 2.4G receiver"), Color32::from_rgb(0x30, 0x80, 0xc0))
-            } else if self.status["stock_firmware"].as_bool() == Some(true) {
-                (self.t("stock firmware (Quill değil)", "stock firmware (not Quill)"), Color32::GRAY)
-            } else {
-                (self.t("klavye bulunamadı", "keyboard not found"), Color32::GRAY)
-            };
-            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.5, col);
-            ui.label(RichText::new(txt).color(col));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let other = if self.lang == Lang::Tr { "EN" } else { "TR" };
-                if ui.small_button(other).clicked() {
-                    self.lang = if self.lang == Lang::Tr { Lang::En } else { Lang::Tr };
-                    self.lang_set = true;
-                    self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"language": self.lang.code()}}));
-                    self.modes = Value::Null; // mode names come in the chosen language
+    fn connection_state(&self) -> (String, Color32, bool) {
+        let p = theme::LIGHT;
+        if self.flashing() {
+            ("Firmware is being flashed".into(), p.danger, false)
+        } else if self.cable() {
+            ("Connected by cable".into(), theme::DARK.ok, true)
+        } else if self.radio() {
+            ("Connected through the 2.4G receiver".into(), theme::DARK.ok, true)
+        } else if self.status["stock_firmware"].as_bool() == Some(true) {
+            ("Stock firmware (not Quill)".into(), Color32::from_rgb(0xc9, 0x8a, 0x1b), false)
+        } else if self.info.is_null() {
+            ("Looking for the keyboard…".into(), Color32::GRAY, false)
+        } else {
+            ("Keyboard not found".into(), Color32::GRAY, false)
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let p = theme::pal(ui);
+        ui.horizontal_centered(|ui| {
+            ui.add_space(2.0);
+            ui.label(theme::strong("Quill").size(16.0));
+            ui.label(RichText::new("F75").size(16.0).color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::button(ui, !self.flashing(), "Reload").on_hover_text("Read every setting from the keyboard again").clicked() {
+                    let past = Instant::now() - Duration::from_secs(60);
+                    (self.t_status, self.t_settings, self.t_cpu) = (past, past, past);
+                    self.modes = Value::Null;
+                    self.colour_loaded = false;
                 }
-                let via = if self.info["daemon"].as_bool() == Some(true) { "aulad" } else { self.t("doğrudan", "direct") };
-                ui.label(RichText::new(via).small().weak());
+                ui.add_space(10.0);
+                if self.be.busy() {
+                    ui.label(theme::muted(ui, "Saving…"));
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                } else {
+                    let (txt, col, _) = self.connection_state();
+                    let txt = match self.status["battery"].as_u64() {
+                        Some(b) if self.cable() || self.radio() => format!("{txt}  ·  {b}%"),
+                        _ => txt,
+                    };
+                    ui.label(theme::muted(ui, txt));
+                    theme::dot(ui, col, 3.5);
+                }
             });
         });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let p = theme::pal(ui);
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(theme::small(ui, "Keyboard"));
+        });
+        ui.add_space(6.0);
+        for (page, name, icon) in PAGES {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+            let on = self.page == page;
+            if on {
+                ui.painter().rect_filled(rect, 6.0, p.accent);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 6.0, p.hover);
+            }
+            let fg = if on { p.on_accent } else { p.text };
+            let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 21.0, rect.center().y), egui::Vec2::splat(18.0));
+            theme::icon(ui, ir, icon, fg);
+            let font = if on { egui::FontId::new(13.0, theme::semibold()) } else { egui::FontId::proportional(13.0) };
+            ui.painter().text(egui::pos2(rect.left() + 40.0, rect.center().y), egui::Align2::LEFT_CENTER, name, font, fg);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.page = page;
+            }
+            ui.add_space(2.0);
+        }
+
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(14.0);
+            let via = if self.info["daemon"].as_bool() == Some(true) {
+                if self.daemon_outdated { "Through aulad (older version)" } else { "Through the aulad service" }
+            } else {
+                "Directly (aulad is not running)"
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(theme::small(ui, via));
+            });
+            let (txt, col, _) = self.connection_state();
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                theme::dot(ui, col, 3.0);
+                ui.add(egui::Label::new(RichText::new(txt).size(12.0)).wrap());
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(theme::small(ui, "Connection"));
+            });
+        });
+    }
+
+    fn page_head(&self, ui: &mut Ui, title: &str, sub: &str) {
+        ui.heading(title);
+        if !sub.is_empty() {
+            ui.add_space(3.0);
+            ui.label(theme::muted(ui, sub));
+        }
+        ui.add_space(18.0);
+    }
+
+    /// banners every page shows above its cards; false = the page has nothing to show
+    fn notices(&mut self, ui: &mut Ui, needs: Needs) -> bool {
         if self.flashing() {
             let why = if self.info["rom_mode"].as_bool() == Some(true) {
-                self.t("Klavye ROM önyükleyicisinde (0c45:7140).", "The keyboard is in the ROM bootloader (0c45:7140).")
+                "The keyboard is in its ROM bootloader (0c45:7140)."
             } else {
-                self.t("Flash kilidi var (aula-flash.lock).", "The flash lock is there (aula-flash.lock).")
+                "The flash lock is present ($XDG_RUNTIME_DIR/aula-flash.lock)."
             };
-            egui::Frame::new().fill(Color32::from_rgb(0x60, 0x20, 0x18)).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
-                ui.label(RichText::new(format!("{why} {}", self.t(
-                    "Flash bitene kadar Quill klavyeye hiçbir şey göndermiyor.",
-                    "Quill sends nothing to the keyboard until flashing is over."))).color(Color32::WHITE));
-            });
+            theme::banner(ui, Kind::Danger, "Firmware is being flashed", &format!("{why} Quill sends nothing to the keyboard until flashing is over."));
+            return false;
         }
+        if self.daemon_outdated {
+            theme::banner(ui, Kind::Warn, "The running aulad service is older than this window",
+                "Commands it does not know yet (clock, CPU report) go straight to the keyboard instead. Install the new aulad and restart it: \
+                 cd aulad && cargo build --release && install -Dm755 target/release/aulad ~/.local/bin/aulad && systemctl --user restart aulad");
+        }
+        let ok = match needs {
+            Needs::Nothing => true,
+            Needs::Any => self.cable() || self.radio(),
+            Needs::Cable => self.cable(),
+        };
+        if !ok {
+            let (head, body) = if (self.cable() || self.radio()) && needs == Needs::Cable {
+                ("This section needs the cable", "Over the 2.4G receiver the keyboard answers only a few settings. Connect it with the USB cable to use this section.")
+            } else if self.status["stock_firmware"].as_bool() == Some(true) {
+                ("This keyboard runs stock firmware", "Quill's settings work with the Quill firmware only.")
+            } else if self.info["cable"] == json!(false) && self.info["dongle"] == json!(false) {
+                ("No keyboard found", "Connect the keyboard with the USB cable or plug in its 2.4G receiver. If it is connected, check that the udev rule is installed (udev/60-quill-f75.rules).")
+            } else {
+                ("Waiting for the keyboard", "The keyboard is there but has not answered yet.")
+            };
+            theme::banner(ui, Kind::Info, head, body);
+        }
+        ok
     }
 
-    fn page_status(&mut self, ui: &mut egui::Ui) {
+    // ------------------------------------------------------------------ pages
+
+    fn page_overview(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Overview", "Your AULA F75 Max with Quill firmware");
+        if !self.notices(ui, Needs::Any) {
+            return;
+        }
         let s = self.status.clone();
-        if self.flashing() {
-            return;
-        }
-        if !self.cable() && !self.radio() {
-            ui.add_space(20.0);
-            ui.label(self.t(
-                "Klavyeyi kabloyla bağlayın ya da 2.4G alıcıyı takın. Kablo yoksa yalnızca pil, ayarlar ve renk değişir.",
-                "Connect the keyboard with the cable or plug in the 2.4G receiver. Without the cable only the battery, settings and colour work."));
-            if self.info["cable"] == json!(false) && self.info["dongle"] == json!(false) {
-                ui.add_space(6.0);
-                ui.label(RichText::new(self.t(
-                    "Klavye görünmüyor. udev kuralı kurulu mu? (udev/60-quill-f75.rules)",
-                    "No keyboard found. Is the udev rule installed? (udev/60-quill-f75.rules)")).weak());
-            }
-            return;
-        }
-        egui::Grid::new("status").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
-            ui.label(self.t("Bağlantı", "Connection"));
-            let c = if self.radio() { "2.4g".to_string() } else { s["connection"].as_str().unwrap_or("usb").to_string() };
-            ui.label(text::connection_now(&c, self.lang));
-            ui.end_row();
+        let st = self.settings.clone();
+        let p = theme::pal(ui);
 
-            ui.label(self.t("Pil", "Battery"));
+        // four tiles
+        let conn = if self.radio() { "2.4g".to_string() } else { s["connection"].as_str().unwrap_or("usb").to_string() };
+        let battery = s["battery"].as_u64();
+        let tiles: [(&str, String, String); 4] = [
+            ("Connection", text::connection_now(&conn), if self.radio() { "Fewer settings over the receiver".into() } else { "All settings available".into() }),
+            ("Battery", battery.map(|b| format!("{b}%")).unwrap_or("—".into()),
+                if s["charging"].as_bool() == Some(true) { "Charging".into() } else { "On battery".into() }),
+            ("Scan rate", st["scan"].as_str().map(|k| format!("{} kHz", k.trim_end_matches('k'))).unwrap_or("—".into()),
+                st["scan_us"].as_f64().filter(|u| *u > 0.0).map(|u| format!("{u:.0} µs per pass")).unwrap_or_default()),
+            ("Lighting", s["mode_name"].as_str().unwrap_or("—").to_string(),
+                if s["own_colour"].as_bool() == Some(true) { "Effect's own colours".into() } else { s["colour_hex"].as_str().unwrap_or("").to_uppercase() }),
+        ];
+        let gap = 14.0;
+        let w = ((ui.available_width() - gap) / 2.0).floor();
+        for pair in tiles.chunks(2) {
             ui.horizontal(|ui| {
-                match s["battery"].as_u64() {
-                    Some(b) => {
-                        ui.add(egui::ProgressBar::new(b as f32 / 100.0).desired_width(180.0).text(format!("%{b}")));
-                    }
-                    None => {
-                        ui.label("—");
-                    }
-                }
-                if s["charging"].as_bool() == Some(true) {
-                    ui.label(self.t("şarj oluyor", "charging"));
+                ui.spacing_mut().item_spacing.x = gap;
+                for (i, (label, value, sub)) in pair.iter().enumerate() {
+                    Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+                        ui.set_width(w - 38.0);
+                        ui.set_min_height(86.0);
+                        ui.vertical(|ui| {
+                        ui.label(theme::small(ui, *label));
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if *label == "Lighting" {
+                                if let Some(c) = s["colour_hex"].as_str().and_then(hex_rgb).filter(|_| s["own_colour"] != json!(true)) {
+                                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                    ui.painter().circle(r.center(), 6.5, rgb(c), Stroke::new(1.0, Color32::from_black_alpha(50)));
+                                }
+                            }
+                            ui.label(theme::strong(value.as_str()).size(19.0));
+                        });
+                        if *label == "Battery" {
+                            if let Some(b) = battery {
+                                ui.add_space(4.0);
+                                let col = if b <= 15 { p.danger } else { p.ok };
+                                theme::meter(ui, b as f32 / 100.0, w - 38.0, col);
+                            }
+                        }
+                        ui.add_space(2.0);
+                        ui.label(theme::small(ui, if sub.is_empty() { " " } else { sub.as_str() }));
+                        });
+                    });
+                    let _ = i;
                 }
             });
-            ui.end_row();
-
-            if self.cable() {
-                ui.label(self.t("Işık modu", "Lighting mode"));
-                ui.label(RichText::new(s["mode_name"].as_str().unwrap_or("—")).strong());
-                ui.end_row();
-
-                ui.label(self.t("Renk", "Colour"));
-                ui.horizontal(|ui| {
-                    if let Some(c) = s["colour_hex"].as_str().and_then(hex_rgb) {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
-                        ui.label(rgb_hex(c));
-                    } else if s["own_colour"].as_bool() == Some(true) {
-                        ui.label(self.t("efektin kendi renkleri", "the effect's own colours"));
-                    } else {
-                        ui.label(s["colour"].as_str().unwrap_or("—"));
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Caps Lock");
-                ui.label(if s["caps_lock"].as_bool() == Some(true) { self.t("açık", "on") } else { self.t("kapalı", "off") });
-                ui.end_row();
-
-                ui.label(self.t("Ekran sayfası", "Screen page"));
-                ui.label(s["screen_page"].to_string());
-                ui.end_row();
-
-                ui.label(self.t("Klavye dili", "Keyboard language"));
-                ui.label(if s["language"] == "tr" { "Türkçe" } else { "English" });
-                ui.end_row();
-            }
-
-            if self.settings_ok() {
-                ui.label(self.t("Tarama hızı", "Scan rate"));
-                let sc = self.settings["scan"].as_str().unwrap_or("4k").to_string();
-                let us = self.settings["scan_us"].as_f64().unwrap_or(0.0);
-                ui.label(format!("{} kHz{}", sc.trim_end_matches('k'), if us > 0.0 { format!("  ·  {us:.0} µs / {}", self.t("tur", "pass")) } else { String::new() }));
-                ui.end_row();
-            }
-        });
-        ui.add_space(14.0);
-        if ui.button(self.t("Saati şimdi eşitle", "Set the clock now")).clicked() {
-            self.be.send(Tag::Clock, json!({"cmd": "clock"}));
+            ui.add_space(gap);
         }
+        ui.add_space(2.0);
+
+        if self.cable() {
+            theme::card(ui, |ui| {
+                theme::card_head(ui, "Keyboard", "");
+                theme::row(ui, true, "Caps Lock", "", |ui| {
+                    ui.label(if s["caps_lock"].as_bool() == Some(true) { "On" } else { "Off" });
+                });
+                theme::row(ui, false, "Screen page", "The page the keyboard's display shows now", |ui| {
+                    ui.label(s["screen_page"].to_string());
+                });
+                theme::row(ui, false, "Keyboard menu language", "Set on the keyboard itself", |ui| {
+                    ui.label(if s["language"] == "tr" { "Turkish" } else { "English" });
+                });
+            });
+        }
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Clock", "");
+            theme::row(ui, true, "Keyboard clock", "aulad sets it when the keyboard connects and every 6 hours (30 minutes over 2.4G).", |ui| {
+                if theme::button(ui, !self.be.busy(), "Sync now").clicked() {
+                    self.be.send(Tag::Clock, json!({"cmd": "clock"}));
+                }
+            });
+        });
+
         if self.info["daemon"] != json!(true) {
-            ui.add_space(10.0);
-            ui.label(RichText::new(self.t(
-                "aulad çalışmıyor: Quill klavyeyle doğrudan konuşuyor. Saat, müzik ve Claude sayfası için aulad'ı çalıştırın (systemctl --user enable --now aulad).",
-                "aulad is not running: Quill talks to the keyboard directly. Run aulad for the clock, music and Claude page (systemctl --user enable --now aulad).")).weak());
+            theme::banner(ui, Kind::Info, "The aulad service is not running",
+                "Quill talks to the keyboard directly. The clock, music cover colour and Claude usage page need aulad: systemctl --user enable --now aulad");
         }
     }
 
-    fn page_lighting(&mut self, ui: &mut egui::Ui) {
-        if !self.cable() && !self.radio() {
-            ui.label(self.t("Klavye bağlı değil.", "Keyboard not connected."));
+    fn page_lighting(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Lighting", "Effect, colour and backlight");
+        if !self.notices(ui, Needs::Any) {
             return;
         }
-        ui.columns(2, |cols| {
-            let ui = &mut cols[0];
-            ui.strong(self.t("Işık modu", "Lighting mode"));
+        let p = theme::pal(ui);
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Effect", "Changes take effect on the keyboard at once.");
             if self.radio() {
-                ui.label(RichText::new(self.t("Mod listesi kablo gerektirir.", "The mode list needs the cable.")).weak());
+                ui.label(theme::muted(ui, "The effect list needs the cable."));
             } else if let Some(list) = self.modes["modes"].as_array().cloned() {
                 let cur = self.status["mode"].as_u64().or(self.modes["current"].as_u64());
-                egui::ScrollArea::vertical().max_height(360.0).id_salt("modes").show(ui, |ui| {
-                    for m in &list {
-                        if m["kind"] == "empty" {
-                            continue;
-                        }
-                        let id = m["id"].as_u64().unwrap_or(0);
-                        let kind = text::mode_kind(m["kind"].as_str().unwrap_or(""), self.lang);
-                        let name = m["name"].as_str().unwrap_or("?");
-                        let label = if kind.is_empty() { name.to_string() } else { format!("{name}   ({kind})") };
-                        if ui.selectable_label(cur == Some(id), label).clicked() && cur != Some(id) {
-                            self.be.send(Tag::Select, json!({"cmd": "select", "mode": id}));
-                        }
+                for (head, custom) in [("Built-in", false), ("Custom", true)] {
+                    let items: Vec<&Value> = list.iter().filter(|m| m["kind"] != "empty" && (m["kind"] == "custom") == custom).collect();
+                    if items.is_empty() {
+                        continue;
                     }
-                });
+                    ui.add_space(6.0);
+                    ui.label(theme::small(ui, head));
+                    ui.add_space(4.0);
+                    let cols = ((ui.available_width() + 6.0) / 156.0).floor().max(1.0) as usize;
+                    let w = (ui.available_width() - 6.0 * (cols as f32 - 1.0)) / cols as f32;
+                    for chunk in items.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for m in chunk {
+                                let id = m["id"].as_u64().unwrap_or(0);
+                                let on = cur == Some(id);
+                                let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Unnamed");
+                                let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                                let (fill, stroke, fg) = if on {
+                                    (p.accent, p.accent, p.on_accent)
+                                } else if resp.hovered() {
+                                    (p.hover, p.control_line, p.text)
+                                } else {
+                                    (p.raised, p.line, p.text)
+                                };
+                                ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                                let font = if on { egui::FontId::new(12.5, theme::semibold()) } else { egui::FontId::proportional(12.5) };
+                                let galley = ui.painter().layout(name.to_string(), font, fg, w - 20.0);
+                                ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                                    self.be.send(Tag::Select, json!({"cmd": "select", "mode": id}));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
             } else {
-                ui.spinner();
-            }
-
-            let ui = &mut cols[1];
-            ui.strong(self.t("Renk", "Colour"));
-            ui.horizontal(|ui| {
-                ui.color_edit_button_srgb(&mut self.rgb);
-                ui.label(rgb_hex(self.rgb));
-                if ui.button(self.t("Uygula", "Apply")).clicked() {
-                    self.be.send(Tag::Colour, json!({"cmd": "color", "hex": rgb_hex(self.rgb)}));
-                }
-            });
-            if ui.button(self.t("Efektin kendi renkleri", "The effect's own colours")).clicked() {
-                self.be.send(Tag::Colour, json!({"cmd": "color", "own": true}));
-            }
-            ui.add_space(14.0);
-            if self.settings_ok() {
-                ui.strong(self.t("Arka ışık", "Backlight"));
-                let r = ui.add(egui::Slider::new(&mut self.brightness, 0..=5).text(self.lang.t("parlaklık", "brightness")));
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    self.change(json!({"brightness": self.brightness}));
-                }
-                let r = ui.add(egui::Slider::new(&mut self.speed, 0..=5).text(self.lang.t("hız", "speed")));
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    self.change(json!({"speed": self.speed}));
-                }
-                let mut music = self.settings["music"].as_bool().unwrap_or(false);
-                if ui.checkbox(&mut music, self.t("Müzik modu (ışık kapağın rengini alır)", "Music mode (backlight takes the cover's colour)")).changed() {
-                    self.change(json!({"music": music}));
-                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(p.accent));
+                    ui.label(theme::muted(ui, "Reading the effect list…"));
+                });
             }
         });
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Colour", "Used by effects that take a single colour.");
+            ui.add_space(4.0);
+            let mut pick = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for c in text::SWATCHES {
+                    let c = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+                    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                    let on = self.colour == c && self.status["own_colour"] != json!(true);
+                    if on {
+                        ui.painter().rect(rect, 8.0, p.raised, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 8.0, p.hover);
+                    }
+                    ui.painter().circle(rect.center(), 11.0, rgb(c), Stroke::new(1.0, Color32::from_black_alpha(45)));
+                    if resp.on_hover_text(rgb_hex(c).to_uppercase()).clicked() {
+                        pick = Some(c);
+                    }
+                }
+            });
+            if let Some(c) = pick {
+                self.set_colour(c);
+            }
+            ui.add_space(8.0);
+            theme::row(ui, false, "Custom colour", "", |ui| {
+                ui.horizontal(|ui| {
+                    let before = self.colour;
+                    ui.color_edit_button_srgb(&mut self.colour);
+                    if self.colour != before {
+                        self.hex = rgb_hex(self.colour);
+                    }
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.hex).desired_width(84.0).char_limit(7).font(egui::FontId::monospace(12.5)));
+                    let parsed = hex_rgb(self.hex.trim());
+                    if r.changed() {
+                        if let Some(c) = parsed {
+                            self.colour = c;
+                        }
+                    }
+                    if theme::primary(ui, parsed.is_some(), "Apply").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && parsed.is_some()) {
+                        self.set_colour(self.colour);
+                    }
+                });
+            });
+            theme::row(ui, false, "Effect colours", "Let the effect use its own colours instead.", |ui| {
+                let on = self.status["own_colour"].as_bool() == Some(true);
+                if theme::button(ui, !on, if on { "In use" } else { "Use effect colours" }).clicked() {
+                    self.be.send(Tag::Colour, json!({"cmd": "color", "own": true}));
+                }
+            });
+        });
+
+        if self.settings_ok() {
+            theme::card(ui, |ui| {
+                theme::card_head(ui, "Backlight", "");
+                theme::row(ui, true, "Brightness", "", |ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::Slider::new(&mut self.brightness, 0..=5).show_value(false));
+                        ui.label(theme::muted(ui, if self.brightness == 0 { "Off".to_string() } else { format!("{} of 5", self.brightness) }));
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            self.change(json!({"brightness": self.brightness}));
+                        }
+                    });
+                });
+                theme::row(ui, false, "Speed", "", |ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::Slider::new(&mut self.speed, 0..=5).show_value(false));
+                        ui.label(theme::muted(ui, format!("{} of 5", self.speed)));
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            self.change(json!({"speed": self.speed}));
+                        }
+                    });
+                });
+                theme::row(ui, false, "Music mode", "The backlight takes the colour of the album cover that is playing. Needs aulad.", |ui| {
+                    let mut music = self.settings["music"].as_bool().unwrap_or(false);
+                    if ui.add(Toggle(&mut music)).changed() {
+                        self.change(json!({"music": music}));
+                    }
+                });
+            });
+        }
     }
 
-    fn page_custom(&mut self, ui: &mut egui::Ui) {
-        if !self.cable() {
-            ui.label(self.t("Özel modlar kablo gerektirir.", "Custom modes need the cable."));
+    fn page_effects(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Custom effects", "Design your own lighting effects and keep up to 16 on the keyboard");
+        if !self.notices(ui, Needs::Cable) {
             return;
         }
+        let p = theme::pal(ui);
         if self.modes.is_null() {
-            ui.spinner();
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().color(p.accent));
+                ui.label(theme::muted(ui, "Reading the custom effects…"));
+            });
             return;
         }
         let nslots = self.modes["custom_slots"].as_u64().unwrap_or(16).clamp(1, 16) as u8;
+        self.slot = self.slot.min(nslots - 1);
         let saved = self.modes["custom"][self.slot.to_string()].clone();
         if self.draft_of.as_ref().is_none_or(|(s, d)| *s != self.slot || *d != saved) {
             self.draft = Draft::from_json(&saved);
             self.draft_of = Some((self.slot, saved.clone()));
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(self.t("Yuva", "Slot"));
-            for s in 0..nslots {
-                let d = &self.modes["custom"][s.to_string()];
-                let name = d["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string)
-                    .unwrap_or_else(|| if d.is_null() { "—".into() } else { format!("{}", s + 1) });
-                if ui.selectable_label(self.slot == s, format!("{} {}", s + 1, if d.is_null() { "·".to_string() } else { name })).clicked() {
-                    self.slot = s;
-                }
-            }
-        });
-        ui.separator();
-        let l = self.lang;
-        let d = &mut self.draft;
-        egui::Grid::new("custom").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
-            ui.label(l.t("Ad", "Name"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(220.0).hint_text(l.t("en fazla 23 bayt", "23 bytes at most")));
-            if r.changed() {
-                while d.name.len() > 23 {
-                    d.name.pop();
-                }
-            }
-            ui.end_row();
-
-            ui.label(l.t("Desen", "Pattern"));
-            egui::ComboBox::from_id_salt("pattern").selected_text(l.t(text::PATTERNS[d.pattern].1, text::PATTERNS[d.pattern].2)).show_ui(ui, |ui| {
-                for (i, p) in text::PATTERNS.iter().enumerate() {
-                    ui.selectable_value(&mut d.pattern, i, l.t(p.1, p.2));
-                }
-            });
-            ui.end_row();
-
-            ui.label(l.t("Renkler", "Colours"));
-            egui::ComboBox::from_id_salt("colourmode").selected_text(l.t(text::COLOURS[d.colour].1, text::COLOURS[d.colour].2)).show_ui(ui, |ui| {
-                for (i, p) in text::COLOURS.iter().enumerate() {
-                    ui.selectable_value(&mut d.colour, i, l.t(p.1, p.2));
-                }
-            });
-            ui.end_row();
-
-            ui.label(l.t("Palet", "Palette"));
-            ui.horizontal(|ui| {
-                for c in d.palette.iter_mut() {
-                    ui.color_edit_button_srgb(c);
-                }
-            });
-            ui.end_row();
-
-            ui.label(l.t("Hız", "Speed"));
-            ui.add(egui::Slider::new(&mut d.speed, 1..=255));
-            ui.end_row();
-            ui.label(l.t("Ölçek", "Scale"));
-            ui.add(egui::Slider::new(&mut d.scale, 1..=255));
-            ui.end_row();
-            ui.label(l.t("En düşük parlaklık", "Floor"));
-            ui.add(egui::Slider::new(&mut d.floor, 0..=255));
-            ui.end_row();
-
-            ui.label(l.t("Yön", "Direction"));
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.reverse, l.t("ters", "reverse"));
-                ui.checkbox(&mut d.mirror_x, l.t("yatay ayna", "mirror x"));
-                ui.checkbox(&mut d.mirror_y, l.t("dikey ayna", "mirror y"));
-                ui.checkbox(&mut d.invert, l.t("tersine çevir", "invert"));
-            });
-            ui.end_row();
-
-            ui.label(l.t("Tuşa basınca", "On key press"));
-            egui::ComboBox::from_id_salt("keys").selected_text(l.t(text::REACTIONS[d.keys].1, text::REACTIONS[d.keys].2)).show_ui(ui, |ui| {
-                for (i, p) in text::REACTIONS.iter().enumerate() {
-                    ui.selectable_value(&mut d.keys, i, l.t(p.1, p.2));
-                }
-            });
-            ui.end_row();
-        });
-        ui.add_space(10.0);
         let busy = self.be.busy();
-        let changed = Draft::from_json(&saved) != self.draft || saved.is_null();
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!busy && changed, egui::Button::new(self.t("Yuvaya kaydet", "Save to slot"))).clicked() {
-                let s = self.slot;
-                self.be.send(Tag::CustomSet(s), json!({"cmd": "custom_set", "slot": s, "data": self.draft.to_json()}));
-            }
-            if ui.add_enabled(!busy && !saved.is_null(), egui::Button::new(self.t("Sil", "Delete"))).clicked() {
-                self.confirm = Some(Confirm::Delete(self.slot));
-            }
-            // the mode that shows this slot, if the firmware lists one
-            let mode = self.modes["modes"].as_array().and_then(|l| l.iter().find(|m| m["slot"].as_u64() == Some(self.slot as u64))).and_then(|m| m["id"].as_u64());
-            if let Some(id) = mode {
-                if ui.add_enabled(!saved.is_null(), egui::Button::new(self.t("Bu modu aç", "Switch to this mode"))).clicked() {
-                    self.be.send(Tag::Select, json!({"cmd": "select", "mode": id}));
-                }
-            }
-            if ui.add_enabled(!busy, egui::Button::new(self.t("Yedekten geri yükle", "Restore the backup"))).on_hover_text(self.t(
-                "~/.config/aula-f75max/custom-modes.json içindeki yuvaları klavyeye yazar (flash yuvaları siler).",
-                "Writes the slots saved in ~/.config/aula-f75max/custom-modes.json back (a flash empties them).")).clicked() {
-                self.be.send(Tag::CustomRestore, json!({"cmd": "custom_restore"}));
-            }
-            if busy {
-                ui.spinner();
-            }
-        });
-    }
 
-    fn page_keyboard(&mut self, ui: &mut egui::Ui) {
-        if !self.settings_ok() {
-            ui.label(match self.settings["error"].as_str() {
-                Some(e) => format!("{}: {e}", self.t("Ayarlar okunamadı", "Settings could not be read")),
-                None => self.t("Klavye bağlı değil.", "Keyboard not connected.").to_string(),
-            });
-            return;
-        }
-        let st = self.settings.clone();
-        egui::Grid::new("kb").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
-            ui.label("Debounce");
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::Slider::new(&mut self.debounce, 1..=30).show_value(false));
-                let txt = if self.debounce == 1 {
-                    self.t("anında", "instant").to_string()
-                } else {
-                    let scan = st["scan_us"].as_f64().unwrap_or(0.0);
-                    let ms = (self.debounce as f64 - 1.0) * scan / 1000.0;
-                    format!("{} {}{}", self.debounce, self.t("tur", "passes"), if scan > 0.0 { format!(" ≈ {ms:.1} ms") } else { String::new() })
-                };
-                ui.label(txt);
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    self.change(json!({"debounce": self.debounce}));
-                }
-            });
-            ui.end_row();
-
-            ui.label("SOCD");
-            let mut socd = st["socd"].as_bool().unwrap_or(false);
-            if ui.checkbox(&mut socd, self.t("son basılan yön kazanır", "last pressed direction wins")).changed() {
-                self.change(json!({"socd": socd}));
-            }
-            ui.end_row();
-
-            ui.label("Rapid trigger");
-            let mut rt = st["rt"].as_u64().unwrap_or(0).min(6) as usize;
-            let l = self.lang;
-            let before = rt;
-            egui::ComboBox::from_id_salt("rt").selected_text(l.t(text::RT[rt].0, text::RT[rt].1)).show_ui(ui, |ui| {
-                for (i, r) in text::RT.iter().enumerate() {
-                    ui.selectable_value(&mut rt, i, l.t(r.0, r.1));
-                }
-            });
-            if rt != before {
-                self.change(json!({"rt": rt}));
-            }
-            ui.end_row();
-
-            if !self.radio() {
-                ui.label(self.t("Tarama hızı", "Scan rate"));
-                ui.vertical(|ui| {
-                    let cur = st["scan"].as_str().unwrap_or("4k").to_string();
+        ui.horizontal_top(|ui| {
+            // slot list
+            ui.allocate_ui_with_layout(vec2(200.0, 0.0), Layout::top_down(Align::Min), |ui| {
+                Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(184.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        for k in ["4k", "8k", "12k"] {
-                            if ui.selectable_label(cur == k, format!("{} kHz", k.trim_end_matches('k'))).clicked() && cur != k {
-                                if k == "12k" {
-                                    self.confirm = Some(Confirm::Scan(k.into()));
-                                } else {
-                                    self.change(json!({"scan": k}));
-                                }
+                        ui.add_space(6.0);
+                        ui.label(theme::small(ui, "Slots"));
+                    });
+                    ui.add_space(4.0);
+                    for s in 0..nslots {
+                        let d = &self.modes["custom"][s.to_string()];
+                        let used = !d.is_null();
+                        let name = d["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string)
+                            .unwrap_or_else(|| if used { text::PATTERNS[pos(&text::PATTERNS, &d["pattern"])].1.to_string() } else { "Empty".into() });
+                        let (rect, resp) = ui.allocate_exact_size(vec2(184.0, 30.0), Sense::click());
+                        let on = self.slot == s;
+                        if on {
+                            ui.painter().rect_filled(rect, 6.0, p.accent);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 6.0, p.hover);
+                        }
+                        let fg = if on { p.on_accent } else if used { p.text } else { p.muted };
+                        ui.painter().text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{}", s + 1),
+                            egui::FontId::proportional(11.0), if on { p.on_accent } else { p.muted });
+                        if used {
+                            let pal = Draft::from_json(d).mode.palette;
+                            for (k, c) in pal.iter().enumerate() {
+                                ui.painter().circle_filled(egui::pos2(rect.left() + 31.0 + k as f32 * 6.0, rect.center().y), 3.2, rgb(*c));
+                            }
+                        }
+                        let font = if on { egui::FontId::new(12.5, theme::semibold()) } else { egui::FontId::proportional(12.5) };
+                        let galley = ui.painter().layout(name, font, fg, 120.0);
+                        ui.painter().galley(egui::pos2(rect.left() + 58.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.slot = s;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        if theme::button(ui, !busy, "Restore backup")
+                            .on_hover_text("Writes the slots saved in ~/.config/aula-f75max/custom-modes.json back to the keyboard (flashing firmware empties them).")
+                            .clicked()
+                        {
+                            self.be.send(Tag::CustomRestore, json!({"cmd": "custom_restore"}));
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+            });
+            ui.add_space(16.0);
+
+            // editor
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
+                let changed = Draft::from_json(&saved) != self.draft || saved.is_null();
+                theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::title(format!("Slot {}", self.slot + 1)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (t, c) = if saved.is_null() { ("Empty", p.muted) } else if changed { ("Unsaved changes", p.warn_text) } else { ("Saved", p.ok) };
+                            ui.label(RichText::new(t).size(11.5).color(c));
+                        });
+                    });
+                    ui.add_space(10.0);
+                    self.preview.show(ui, &self.draft.mode);
+                    ui.add_space(4.0);
+                    ui.label(theme::small(ui, "Preview, computed from the firmware's own effect code. Key reactions show on the keyboard only."));
+                });
+
+                let d = &mut self.draft;
+                theme::card(ui, |ui| {
+                    theme::card_head(ui, "Effect", "");
+                    theme::row(ui, true, "Name", "Shown on the keyboard's screen", |ui| {
+                        let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(220.0).hint_text("Up to 23 bytes"));
+                        if r.changed() {
+                            while d.name.len() > 23 {
+                                d.name.pop();
                             }
                         }
                     });
-                    ui.label(RichText::new(self.t(
-                        "8 kHz: ışıklar ve ekran açık. 12 kHz: ışıklar kapanır. Klavye her takılışta 4 kHz ile başlar (firmware v98+).",
-                        "8 kHz: LEDs and screen stay on. 12 kHz: LEDs go off. The keyboard starts at 4 kHz on every plug-in (firmware v98+).")).small().weak());
-                    let mut on_plug = self.prefs["scan_on_plug"].as_str().map(str::to_string);
+                    theme::row(ui, false, "Pattern", "", |ui| {
+                        egui::ComboBox::from_id_salt("pattern").width(220.0).selected_text(text::PATTERNS[d.mode.pattern].1).show_ui(ui, |ui| {
+                            for (i, p) in text::PATTERNS.iter().enumerate() {
+                                ui.selectable_value(&mut d.mode.pattern, i, p.1);
+                            }
+                        });
+                    });
+                    theme::row(ui, false, "Colours", "", |ui| {
+                        let names: Vec<&str> = text::COLOURS.iter().map(|c| c.1).collect();
+                        if let Some(i) = theme::segmented(ui, "colours", &names, Some(d.mode.colour), true) {
+                            d.mode.colour = i;
+                        }
+                    });
+                    theme::row(ui, false, "Palette", "Four stops, left to right", |ui| {
+                        ui.horizontal(|ui| {
+                            for c in d.mode.palette.iter_mut() {
+                                ui.color_edit_button_srgb(c);
+                            }
+                        });
+                    });
+                    theme::row(ui, false, "Speed", "", |ui| {
+                        ui.add(egui::Slider::new(&mut d.mode.speed, 1..=255).show_value(false));
+                    });
+                    theme::row(ui, false, "Scale", "", |ui| {
+                        ui.add(egui::Slider::new(&mut d.mode.scale, 1..=255).show_value(false));
+                    });
+                    theme::row(ui, false, "Background level", "For Radar, Scanner, Sparkle and Rain", |ui| {
+                        ui.add(egui::Slider::new(&mut d.mode.floor, 0..=255).show_value(false));
+                    });
+                    theme::row(ui, false, "Reverse direction", "", |ui| {
+                        ui.add(Toggle(&mut d.mode.reverse));
+                    });
+                    theme::row(ui, false, "Mirror left and right", "", |ui| {
+                        ui.add(Toggle(&mut d.mode.mirror_x));
+                    });
+                    theme::row(ui, false, "Mirror top and bottom", "", |ui| {
+                        ui.add(Toggle(&mut d.mode.mirror_y));
+                    });
+                    theme::row(ui, false, "Invert brightness", "", |ui| {
+                        ui.add(Toggle(&mut d.mode.invert));
+                    });
+                    theme::row(ui, false, "When a key is pressed", "", |ui| {
+                        egui::ComboBox::from_id_salt("keys").width(220.0).selected_text(text::REACTIONS[d.keys].1).show_ui(ui, |ui| {
+                            for (i, p) in text::REACTIONS.iter().enumerate() {
+                                ui.selectable_value(&mut d.keys, i, p.1);
+                            }
+                        });
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, !busy && changed, "Save to slot").clicked() {
+                        let s = self.slot;
+                        self.be.send(Tag::CustomSet(s), json!({"cmd": "custom_set", "slot": s, "data": self.draft.to_json()}));
+                    }
+                    // the lighting mode that shows this slot, if the firmware lists one
+                    let mode = self.modes["modes"].as_array()
+                        .and_then(|l| l.iter().find(|m| m["slot"].as_u64() == Some(self.slot as u64)))
+                        .and_then(|m| m["id"].as_u64());
+                    if let Some(id) = mode {
+                        if theme::button(ui, !saved.is_null() && !busy, "Show on keyboard").clicked() {
+                            self.be.send(Tag::Select, json!({"cmd": "select", "mode": id}));
+                        }
+                    }
+                    if theme::button(ui, changed && !saved.is_null(), "Revert").clicked() {
+                        self.draft_of = None;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::danger_button(ui, !busy && !saved.is_null(), "Delete").clicked() {
+                            self.confirm = Some(Confirm::Delete(self.slot));
+                        }
+                    });
+                });
+                ui.add_space(20.0);
+            });
+        });
+    }
+
+    fn page_typing(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Typing", "How the keyboard reads your keys");
+        if !self.notices(ui, Needs::Any) {
+            return;
+        }
+        if !self.settings_ok() {
+            let e = self.settings["error"].as_str().unwrap_or("The keyboard has not answered yet.").to_string();
+            theme::banner(ui, Kind::Info, "Settings could not be read", &e);
+            return;
+        }
+        let st = self.settings.clone();
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Keys", "");
+            let scan = st["scan_us"].as_f64().unwrap_or(0.0);
+            theme::row(ui, true, "Debounce", "How many scan passes a key must hold still before it counts", |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::Slider::new(&mut self.debounce, 1..=30).show_value(false));
+                    let txt = if self.debounce == 1 {
+                        "Instant".to_string()
+                    } else if scan > 0.0 {
+                        format!("{} passes · {:.1} ms", self.debounce, (self.debounce as f64 - 1.0) * scan / 1000.0)
+                    } else {
+                        format!("{} passes", self.debounce)
+                    };
+                    ui.label(theme::muted(ui, txt));
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        self.change(json!({"debounce": self.debounce}));
+                    }
+                });
+            });
+            theme::row(ui, false, "SOCD", "When opposite directions are held, the last one pressed wins", |ui| {
+                let mut socd = st["socd"].as_bool().unwrap_or(false);
+                if ui.add(Toggle(&mut socd)).changed() {
+                    self.change(json!({"socd": socd}));
+                }
+            });
+            theme::row(ui, false, "Rapid trigger", "", |ui| {
+                let mut rt = st["rt"].as_u64().unwrap_or(0).min(6) as usize;
+                let before = rt;
+                egui::ComboBox::from_id_salt("rt").width(160.0).selected_text(text::RT[rt]).show_ui(ui, |ui| {
+                    for (i, r) in text::RT.iter().enumerate() {
+                        ui.selectable_value(&mut rt, i, *r);
+                    }
+                });
+                if rt != before {
+                    self.change(json!({"rt": rt}));
+                }
+            });
+        });
+
+        if !self.radio() {
+            theme::card(ui, |ui| {
+                theme::card_head(ui, "Scan rate", "The keyboard starts at 4 kHz every time it powers up (firmware v98 and later).");
+                let cur = st["scan"].as_str().unwrap_or("4k").to_string();
+                theme::row(ui, true, "Rate", "8 kHz keeps the lights and screen on. At 12 kHz the lights turn off.", |ui| {
+                    let keys = ["4k", "8k", "12k"];
+                    let i = keys.iter().position(|k| *k == cur);
+                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "12 kHz"], i, !self.be.busy()) {
+                        if keys[n] == "12k" {
+                            self.confirm = Some(Confirm::Scan("12k".into()));
+                        } else {
+                            self.change(json!({"scan": keys[n]}));
+                        }
+                    }
+                });
+                let on_plug = self.prefs["scan_on_plug"].as_str().map(str::to_string);
+                let note = match &on_plug {
+                    Some(k) => format!("aulad sets {} kHz each time the keyboard appears on the cable.", k.trim_end_matches('k')),
+                    None => "Off: the keyboard stays at 4 kHz after it is plugged in.".to_string(),
+                };
+                theme::row(ui, false, "Set again on plug-in", &note, |ui| {
                     let mut want = on_plug.is_some();
-                    let lbl = self.t("Takınca bu hızı aulad yeniden uygulasın", "Let aulad set this rate again on every plug-in");
-                    if ui.checkbox(&mut want, lbl).changed() {
+                    if ui.add(Toggle(&mut want)).changed() {
                         if want {
                             let k = if cur == "4k" { "8k".to_string() } else { cur.clone() };
                             self.confirm = Some(Confirm::ScanOnPlug(k));
                         } else {
-                            on_plug = None;
-                            self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"scan_on_plug": on_plug}}));
-                        }
-                    }
-                    if let Some(k) = &on_plug {
-                        ui.label(RichText::new(format!("{}: {} kHz", self.t("açık", "on"), k.trim_end_matches('k'))).small().weak());
-                    }
-                });
-                ui.end_row();
-            }
-
-            ui.label(self.t("Bağlantı", "Connection"));
-            ui.vertical(|ui| {
-                let cur = st["connection"].as_str().unwrap_or("switch").to_string();
-                ui.horizontal(|ui| {
-                    for (id, tr, en) in text::CONN {
-                        if ui.selectable_label(cur == id, self.lang.t(tr, en)).clicked() && cur != id {
-                            self.confirm = Some(Confirm::Connection(id.into()));
+                            self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"scan_on_plug": null}}));
                         }
                     }
                 });
-                let now = text::connection_now(st["connection_now"].as_str().unwrap_or("?"), self.lang);
-                let sw = text::connection_now(st["switch"].as_str().unwrap_or("?"), self.lang);
-                ui.label(RichText::new(format!("{}: {now}   ·   switch: {sw}", self.t("şu an", "now"))).small().weak());
             });
-            ui.end_row();
-        });
-        if st["pending"].as_bool() == Some(true) {
-            ui.label(RichText::new(self.t("Klavye değişikliği kaydediyor…", "The keyboard is saving the change…")).weak());
         }
-    }
 
-    fn page_performance(&mut self, ui: &mut egui::Ui) {
-        if !self.cable() {
-            ui.label(self.t("Ölçümler kablo gerektirir.", "Measurements need the cable."));
-            return;
-        }
-        ui.strong(self.t("Tuş gecikmesi (basıştan USB raporuna)", "Key latency (key press to USB report)"));
-        let lat = self.settings["latency"].clone();
-        if lat["keys"].as_u64().unwrap_or(0) == 0 {
-            ui.label(self.t("Ölçmek için yazmaya başlayın.", "Start typing to measure."));
-        } else {
-            let ms = |k: &str| lat[k].as_f64().unwrap_or(0.0) / 1000.0;
-            ui.label(format!("{}: {}   ·   {} {:.2} ms   ·   {} {:.2} ms   ·   {} {:.2} ms",
-                self.t("tuş", "keys"), lat["keys"], self.t("ortalama", "avg"), ms("avg_us"),
-                self.t("en iyi", "best"), ms("min_us"), self.t("en kötü", "worst"), ms("max_us")));
-            let hist: Vec<f32> = lat["hist"].as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default();
-            bars(ui, &hist, &text::LAT_BUCKETS, "ms");
-        }
-        if ui.button(self.t("Gecikme ölçümünü sıfırla", "Reset the latency test")).clicked() {
-            self.change(json!({"latency_reset": true}));
-        }
-        ui.add_space(16.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong(self.t("İşlemci (LED / tarama kesmesi)", "CPU (LED / key scan interrupt)"));
-            let live = self.lang.t("canlı", "live");
-            ui.checkbox(&mut self.cpu_live, live);
-            if ui.small_button(self.t("Yeni pencere", "New window")).on_hover_text(self.t("Sayaçları sıfırlar", "Resets the counters")).clicked() {
-                self.be.send(Tag::CpuReset, json!({"cmd": "cpu", "reset": true}));
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Connection", "");
+            let cur = st["connection"].as_str().unwrap_or("switch").to_string();
+            let now = text::connection_now(st["connection_now"].as_str().unwrap_or("?"));
+            let sw = text::connection_now(st["switch"].as_str().unwrap_or("?"));
+            theme::row(ui, true, "Use", &format!("Now: {now}. The switch on the keyboard is at {sw}."), |ui| {
+                let names: Vec<&str> = text::CONN.iter().map(|c| c.1).collect();
+                let i = text::CONN.iter().position(|c| c.0 == cur);
+                if let Some(n) = theme::segmented(ui, "conn", &names, i, !self.be.busy()) {
+                    self.confirm = Some(Confirm::Connection(text::CONN[n].0.into()));
+                }
+            });
+            if st["pending"].as_bool() == Some(true) {
+                ui.label(theme::small(ui, "The keyboard is saving the change…"));
             }
         });
-        let c = self.cpu.clone();
-        if c["ok"].as_bool() != Some(true) {
-            ui.label(RichText::new(c["error"].as_str().unwrap_or("…")).weak());
+    }
+
+    fn page_performance(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Performance", "Measured on the keyboard itself");
+        if !self.notices(ui, Needs::Cable) {
             return;
         }
-        let load = c["irq_load"].as_f64().unwrap_or(0.0);
-        ui.add(egui::ProgressBar::new((load / 100.0) as f32).desired_width(320.0).text(format!("{} %{load:.1}", self.t("kesme yükü", "interrupt load"))));
-        egui::Grid::new("cpu").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-            ui.label(self.t("Kesme / saniye", "Interrupts / s"));
-            ui.label(format!("{}", c["irq_per_s"]));
-            ui.end_row();
-            ui.label(self.t("Kesme süresi (ort. / en çok)", "Interrupt time (avg / max)"));
-            ui.label(format!("{} µs / {} µs", c["irq_avg_us"], c["irq_max_us"]));
-            ui.end_row();
-            ui.label(self.t("Tarama turu / saniye", "Scan passes / s"));
-            ui.label(format!("{}  ({} µs)", c["scan_per_s"], c["scan_avg_us"]));
-            ui.end_row();
-            ui.label(self.t("Atlanan tick (v102)", "Skipped ticks (v102)"));
-            ui.label(format!("{}", c["skips"]));
-            ui.end_row();
-            ui.label(self.t("Pencere", "Window"));
-            ui.label(format!("{:.1} s", c["window_us"].as_f64().unwrap_or(0.0) / 1e6));
-            ui.end_row();
+        let p = theme::pal(ui);
+        let lat = self.settings["latency"].clone();
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(theme::title("Key latency"));
+                    ui.label(theme::muted(ui, "From a key press to the USB report leaving the keyboard"));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, true, "Reset").clicked() {
+                        self.change(json!({"latency_reset": true}));
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            if lat["keys"].as_u64().unwrap_or(0) == 0 {
+                ui.label(theme::muted(ui, "Start typing to measure."));
+                ui.add_space(4.0);
+                return;
+            }
+            let ms = |k: &str| lat[k].as_f64().unwrap_or(0.0) / 1000.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 28.0;
+                for (label, v) in [("Average", format!("{:.2} ms", ms("avg_us"))), ("Best", format!("{:.2} ms", ms("min_us"))),
+                    ("Worst", format!("{:.2} ms", ms("max_us"))), ("Keys measured", lat["keys"].to_string())] {
+                    ui.vertical(|ui| {
+                        ui.label(theme::small(ui, label));
+                        ui.label(theme::strong(v).size(20.0));
+                    });
+                }
+            });
+            ui.add_space(14.0);
+            let hist: Vec<f32> = lat["hist"].as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default();
+            bars(ui, &hist, &text::LAT_BUCKETS, p);
+        });
+
+        let c = self.cpu.clone();
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(theme::title("Processor"));
+                    ui.label(theme::muted(ui, "Time spent in the LED and key scan interrupt"));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, true, "Reset counters").clicked() {
+                        self.be.send(Tag::CpuReset, json!({"cmd": "cpu", "reset": true}));
+                    }
+                    ui.add(Toggle(&mut self.cpu_live));
+                    ui.label(theme::muted(ui, "Live"));
+                });
+            });
+            ui.add_space(8.0);
+            if c["ok"].as_bool() != Some(true) {
+                ui.label(theme::muted(ui, c["error"].as_str().unwrap_or("Reading…")));
+                return;
+            }
+            let load = c["irq_load"].as_f64().unwrap_or(0.0);
+            theme::row(ui, true, "Interrupt load", "", |ui| {
+                ui.horizontal(|ui| {
+                    let col = if load > 85.0 { p.danger } else { p.accent };
+                    theme::meter(ui, (load / 100.0) as f32, 200.0, col);
+                    ui.label(theme::strong(format!("{load:.1}%")));
+                });
+            });
+            theme::row(ui, false, "Interrupts per second", "", |ui| {
+                ui.label(c["irq_per_s"].to_string());
+            });
+            theme::row(ui, false, "Interrupt time", "Average / longest", |ui| {
+                ui.label(format!("{} µs / {} µs", c["irq_avg_us"], c["irq_max_us"]));
+            });
+            theme::row(ui, false, "Scan passes per second", "", |ui| {
+                ui.label(format!("{}  ·  {} µs each", c["scan_per_s"], c["scan_avg_us"]));
+            });
+            theme::row(ui, false, "Skipped ticks", "Counted by firmware v102", |ui| {
+                ui.label(c["skips"].to_string());
+            });
+            theme::row(ui, false, "Measured over", "", |ui| {
+                ui.label(format!("{:.1} s", c["window_us"].as_f64().unwrap_or(0.0) / 1e6));
+            });
         });
     }
 
-    fn page_app(&mut self, ui: &mut egui::Ui) {
+    fn page_settings(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Settings", "This window and the aulad service");
+        self.notices(ui, Needs::Nothing);
         let i = self.info.clone();
-        let yes = |b: &Value| if b.as_bool() == Some(true) { self.t("evet", "yes") } else { self.t("hayır", "no") };
-        egui::Grid::new("app").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-            ui.label(self.t("Sürüm", "Version"));
-            ui.label(format!("quill {}  ·  aulad {}", env!("CARGO_PKG_VERSION"), i["version"].as_str().unwrap_or("?")));
-            ui.end_row();
-            ui.label(self.t("aulad servisi çalışıyor", "aulad service running"));
-            ui.label(yes(&i["daemon"]));
-            ui.end_row();
-            ui.label(self.t("Kablo", "Cable"));
-            ui.label(yes(&i["cable"]));
-            ui.end_row();
-            ui.label(self.t("2.4G alıcı", "2.4G receiver"));
-            ui.label(yes(&i["dongle"]));
-            ui.end_row();
-            ui.label(self.t("Flash kilidi", "Flash lock"));
-            ui.label(yes(&i["flash_lock"]));
-            ui.end_row();
-            ui.label(self.t("ROM önyükleyici", "ROM bootloader"));
-            ui.label(yes(&i["rom_mode"]));
-            ui.end_row();
+        let yes = |b: &Value| if b.as_bool() == Some(true) { "Yes" } else { "No" };
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Appearance", "");
+            theme::row(ui, true, "Theme", "", |ui| {
+                let cur = match self.prefs["theme"].as_str() {
+                    Some("light") => 1,
+                    Some("dark") => 2,
+                    _ => 0,
+                };
+                if let Some(n) = theme::segmented(ui, "theme", &["System", "Light", "Dark"], Some(cur), true) {
+                    let v = [Value::Null, json!("light"), json!("dark")][n].clone();
+                    self.prefs["theme"] = v.clone();
+                    self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"theme": v}}));
+                }
+            });
         });
-        ui.add_space(14.0);
-        ui.label(RichText::new(self.t(
-            "Quill firmware yazmaz ve klavyeyi ROM moduna sokmaz. Yalnızca Quill'in ayar komutlarını gönderir (D0 D1 D2 DF E2 E3 E4 E5 E9 EC); \
-             flash kilidi ya da ROM modundaki klavye görünürken hiçbir şey göndermez. Flash için tools/flash_guard.py kullanılır.",
-            "Quill never writes firmware or puts the keyboard into ROM mode. It only sends Quill's settings commands (D0 D1 D2 DF E2 E3 E4 E5 E9 EC) \
-             and sends nothing while the flash lock or a keyboard in ROM mode is there. Flashing stays with tools/flash_guard.py.")).weak());
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Service", "");
+            theme::row(ui, true, "aulad running", "Keeps the clock, music colour and Claude page up to date", |ui| {
+                ui.label(yes(&i["daemon"]));
+            });
+            theme::row(ui, false, "Version", "", |ui| {
+                ui.label(format!("quill {}  ·  aulad {}", env!("CARGO_PKG_VERSION"), i["version"].as_str().unwrap_or("?")));
+            });
+            if self.daemon_outdated {
+                theme::row(ui, false, "Service version", "", |ui| {
+                    ui.label(RichText::new("Older than this window: reinstall and restart it").color(theme::pal(ui).warn_text));
+                });
+            }
+        });
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Devices", "");
+            theme::row(ui, true, "Cable", "", |ui| { ui.label(yes(&i["cable"])); });
+            theme::row(ui, false, "2.4G receiver", "", |ui| { ui.label(yes(&i["dongle"])); });
+            theme::row(ui, false, "Flash lock", "", |ui| { ui.label(yes(&i["flash_lock"])); });
+            theme::row(ui, false, "ROM bootloader", "", |ui| { ui.label(yes(&i["rom_mode"])); });
+        });
+
+        theme::banner(ui, Kind::Info, "What Quill sends",
+            "Quill never writes firmware and never puts the keyboard into ROM mode. It only sends Quill's settings commands \
+             (D0 D1 D2 DF E2 E3 E4 E5 E9 EC), and nothing at all while the flash lock or a keyboard in ROM mode is present. \
+             Flashing stays with tools/flash_guard.py.");
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
-        let (title, body) = match c {
+        let (title, body, go) = match c {
             Confirm::Connection(id) => (
-                self.t("Bağlantı değişsin mi?", "Change the connection?").to_string(),
-                format!("{} {}. {}", self.t("Klavye şuna geçecek:", "The keyboard will switch to:"), text::label(&text::CONN, id, self.lang),
-                    self.t("Kablodan ayrılırsa bu pencere ayarlara yalnızca 2.4G alıcıyla ulaşabilir. Klavyedeki Ayarlar menüsünden geri alınabilir.",
-                        "If it leaves the cable, this window can reach it only through the 2.4G receiver. The keyboard's own Settings menu can undo it."))),
+                "Change the connection?".to_string(),
+                format!("The keyboard will switch to {}. If it leaves the cable, this window can reach it only through the 2.4G receiver. \
+                    The keyboard's own Settings menu can switch it back.", text::connection_now(id)),
+                "Switch",
+            ),
             Confirm::Scan(_) => (
-                self.t("12 kHz'e geçilsin mi?", "Switch to 12 kHz?").to_string(),
-                self.t("12 kHz'de ışıklar kapanır ve ekran yalnızca bir şey değişince çizilir. Çıkarıp takınca 4 kHz'e döner.",
-                    "At 12 kHz the LEDs go off and the screen is drawn only when something changes. Unplugging brings back 4 kHz.").to_string()),
+                "Switch to 12 kHz?".to_string(),
+                "At 12 kHz the lights turn off and the screen is drawn only when something changes. Unplugging the keyboard brings back 4 kHz.".to_string(),
+                "Switch to 12 kHz",
+            ),
             Confirm::Delete(s) => (
-                format!("{} {}?", self.t("Yuva silinsin mi:", "Delete slot"), s + 1),
-                self.t("Bu yuvadaki özel mod klavyeden ve yedekten silinir.", "The custom mode in this slot is removed from the keyboard and the backup.").to_string()),
+                format!("Delete slot {}?", s + 1),
+                "The custom effect in this slot is removed from the keyboard and from the backup.".to_string(),
+                "Delete",
+            ),
             Confirm::ScanOnPlug(k) => (
-                self.t("Takınca yeniden uygulansın mı?", "Set it again on every plug-in?").to_string(),
-                format!("{} {} kHz. {}", self.t("aulad, klavye kabloyla her göründüğünde 30 saniye sonra tarama hızını şuna getirecek:",
-                    "Each time the keyboard appears on the cable, aulad will set the scan rate after 30 seconds to:"), k.trim_end_matches('k'),
-                    self.t("Firmware bunu bilerek kaydetmiyor; bir sorun çıkarsa bu kutuyu kapatın. Flash'tan sonraki 10 dakika uygulanmaz.",
-                        "The firmware does not save it on purpose; if anything goes wrong, turn this off. It is skipped for 10 minutes after a flash."))),
+                "Set the scan rate on every plug-in?".to_string(),
+                format!("Each time the keyboard appears on the cable, aulad will set it to {} kHz after 30 seconds. The firmware leaves this \
+                    out on purpose; if anything goes wrong, turn it off. It is skipped for 10 minutes after a flash.", k.trim_end_matches('k')),
+                "Turn on",
+            ),
         };
+        let danger = matches!(c, Confirm::Delete(_));
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("quill-confirm")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
-            ui.heading(title);
-            ui.add_space(6.0);
-            ui.label(body);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button(self.t("Evet", "Yes")).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button(self.t("Vazgeç", "Cancel")).clicked() {
-                    answer = Some(false);
-                }
+        let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
+        egui::Modal::new(egui::Id::unique("quill-confirm"))
+            .frame(Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::same(22)))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(theme::title(title).size(16.0));
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(body).size(13.0).color(p.muted)).wrap());
+                ui.add_space(18.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = if danger { theme::danger_button(ui, true, go) } else { theme::primary(ui, true, go) };
+                    if r.clicked() {
+                        answer = Some(true);
+                    }
+                    if theme::button(ui, true, "Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
             });
-        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(false);
+        }
         if let Some(yes) = answer {
             let c = self.confirm.take().unwrap();
             if yes {
@@ -875,79 +1187,116 @@ impl App {
             }
         }
     }
-}
 
-/// a small bar chart: one bar per bucket, the count over it
-fn bars(ui: &mut egui::Ui, v: &[f32], labels: &[&str], unit: &str) {
-    let max = v.iter().cloned().fold(1.0, f32::max);
-    let w = 44.0;
-    let h = 90.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w * v.len() as f32, h + 34.0), egui::Sense::hover());
-    let p = ui.painter();
-    let col = ui.visuals().selection.bg_fill;
-    let txt = ui.visuals().text_color();
-    for (i, x) in v.iter().enumerate() {
-        let left = rect.left() + i as f32 * w + 4.0;
-        let bh = (x / max) * h;
-        let r = egui::Rect::from_min_max(egui::pos2(left, rect.top() + 14.0 + h - bh), egui::pos2(left + w - 8.0, rect.top() + 14.0 + h));
-        p.rect_filled(r, 2.0, col);
-        p.text(egui::pos2(left + (w - 8.0) / 2.0, r.top() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{x}"), egui::FontId::proportional(11.0), txt);
-        if let Some(l) = labels.get(i) {
-            p.text(egui::pos2(left + (w - 8.0) / 2.0, rect.top() + 18.0 + h), egui::Align2::CENTER_TOP, *l, egui::FontId::proportional(11.0), txt);
+    /// short message in the bottom right corner for a few seconds
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some((m, err, at)) = &self.note else { return };
+        let age = at.elapsed().as_secs_f32();
+        if age > 4.5 {
+            self.note = None;
+            return;
+        }
+        let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
+        let alpha = ((4.5 - age) / 0.4).clamp(0.0, 1.0);
+        egui::Area::new(egui::Id::unique("quill-toast")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -18.0)).interactable(false).show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            Frame::new().fill(p.surface).stroke(Stroke::new(1.0, if *err { p.danger } else { p.line })).corner_radius(10)
+                .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(30) })
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(320.0);
+                    ui.horizontal(|ui| {
+                        theme::dot(ui, if *err { p.danger } else { p.ok }, 3.5);
+                        ui.add(egui::Label::new(RichText::new(m.as_str()).size(12.5).color(if *err { p.danger } else { p.text })).wrap());
+                    });
+                });
+        });
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.prefs.is_null() {
+            return;
+        }
+        let want = self.prefs["theme"].as_str().unwrap_or("system").to_string();
+        if self.theme_set.as_deref() != Some(&want) {
+            ctx.set_theme(match want.as_str() {
+                "light" => ThemePreference::Light,
+                "dark" => ThemePreference::Dark,
+                _ => ThemePreference::System,
+            });
+            self.theme_set = Some(want);
         }
     }
-    p.text(egui::pos2(rect.right() + 4.0, rect.top() + 18.0 + h), egui::Align2::LEFT_TOP, unit, egui::FontId::proportional(11.0), txt);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Needs {
+    Nothing,
+    Any,
+    Cable,
+}
+
+/// histogram of key latency: one bar per bucket, the count over it
+fn bars(ui: &mut Ui, v: &[f32], labels: &[&str], p: theme::Pal) {
+    let max = v.iter().cloned().fold(1.0, f32::max);
+    let n = v.len().max(1) as f32;
+    let full = ui.available_width().min(680.0);
+    let w = full / n;
+    let h = 96.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(full, h + 40.0), Sense::hover());
+    let painter = ui.painter();
+    let base = rect.top() + 16.0 + h;
+    painter.hline(rect.x_range(), base, Stroke::new(1.0, p.line));
+    for (i, x) in v.iter().enumerate() {
+        let left = rect.left() + i as f32 * w + 5.0;
+        let bh = ((x / max) * h).max(if *x > 0.0 { 2.0 } else { 0.0 });
+        let r = egui::Rect::from_min_max(egui::pos2(left, base - bh), egui::pos2(left + w - 10.0, base));
+        painter.rect_filled(r, egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, p.accent);
+        let cx = left + (w - 10.0) / 2.0;
+        painter.text(egui::pos2(cx, r.top() - 3.0), egui::Align2::CENTER_BOTTOM, format!("{x}"), egui::FontId::proportional(11.0), p.muted);
+        if let Some(l) = labels.get(i) {
+            painter.text(egui::pos2(cx, base + 6.0), egui::Align2::CENTER_TOP, *l, egui::FontId::proportional(11.0), p.muted);
+        }
+    }
+    painter.text(egui::pos2(rect.left(), base + 22.0), egui::Align2::LEFT_TOP, "milliseconds", egui::FontId::proportional(11.0), p.muted);
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.take();
-        self.poll();
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.take();
+        self.apply_theme(&ctx);
+        self.poll();
         ctx.request_repaint_after(Duration::from_millis(250));
+        let p = theme::pal(ui);
 
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.header(ui);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let pages = [
-                    (Page::Status, self.t("Durum", "Status")),
-                    (Page::Lighting, self.t("Işık", "Lighting")),
-                    (Page::Custom, self.t("Özel modlar", "Custom modes")),
-                    (Page::Keyboard, self.t("Klavye", "Keyboard")),
-                    (Page::Performance, self.t("Performans", "Performance")),
-                    (Page::App, self.t("Uygulama", "App")),
-                ];
-                for (p, name) in pages {
-                    ui.selectable_value(&mut self.page, p, name);
-                }
-            });
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("bottom").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some((m, err, at)) = &self.note {
-                    if at.elapsed() < Duration::from_secs(6) {
-                        let c = if *err { Color32::from_rgb(0xd0, 0x50, 0x40) } else { ui.visuals().weak_text_color() };
-                        ui.label(RichText::new(m.as_str()).color(c));
+        egui::Panel::top("bar")
+            .exact_size(52.0)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(20, 0)))
+            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::left("nav")
+            .exact_size(214.0)
+            .resizable(false)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 0)))
+            .show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { left: 34, right: 34, top: 28, bottom: 24 }).show(ui, |ui| {
+                    let w = ui.available_width().min(780.0);
+                    ui.set_max_width(w);
+                    match self.page {
+                        Page::Overview => self.page_overview(ui),
+                        Page::Lighting => self.page_lighting(ui),
+                        Page::Effects => self.page_effects(ui),
+                        Page::Typing => self.page_typing(ui),
+                        Page::Performance => self.page_performance(ui),
+                        Page::Settings => self.page_settings(ui),
                     }
-                }
-                if self.be.busy() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.spinner(); });
-                }
+                });
             });
         });
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.page {
-                Page::Status => self.page_status(ui),
-                Page::Lighting => self.page_lighting(ui),
-                Page::Custom => self.page_custom(ui),
-                Page::Keyboard => self.page_keyboard(ui),
-                Page::Performance => self.page_performance(ui),
-                Page::App => self.page_app(ui),
-            });
-        });
+        self.toast(&ctx);
         self.confirm_dialog(&ctx);
     }
 }

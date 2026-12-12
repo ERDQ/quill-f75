@@ -38,10 +38,24 @@ pub fn direct(req: &Value) -> Value {
     }
 }
 
-/// through the daemon when it runs, else direct; the answer says which ("via": "daemon" | "direct")
+/// an older aulad that is still running answers commands added since with "unknown command"
+pub fn unknown_command(v: &Value) -> bool {
+    v.get("error").and_then(|e| e.as_str()).is_some_and(|e| e.starts_with("unknown command"))
+}
+
+/// through the daemon when it runs, else direct; the answer says which ("via": "daemon" | "direct").
+/// A command the running daemon does not know yet (it was installed before this version) runs here instead,
+/// under the same aula-hid.lock, and the answer carries "daemon_outdated": true.
 pub fn request(req: &Value) -> Value {
     let (mut v, via) = match UnixStream::connect(daemon::socket_path()) {
         Ok(_) => match ask_daemon(req, Duration::from_secs(8)) {
+            Ok(v) if unknown_command(&v) => {
+                let mut d = direct(req);
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("daemon_outdated".into(), json!(true));
+                }
+                (d, "direct")
+            }
             Ok(v) => (v, "daemon"),
             Err(_) => (direct(req), "direct"),
         },

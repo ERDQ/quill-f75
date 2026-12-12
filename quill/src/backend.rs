@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tag {
@@ -51,13 +52,28 @@ impl Backend {
         let (jtx, jrx) = channel::<(Tag, Value)>();
         let (dtx, drx) = channel();
         thread::spawn(move || {
+            // whether the running aulad knows this version's commands, asked every 10 s
+            let mut daemon_checked: Option<Instant> = None;
+            let mut daemon_outdated = false;
             for (tag, req) in jrx {
                 let v = if tag == Tag::Info {
                     let mut v = ops::info();
-                    v["daemon"] = json!(client::daemon_running());
+                    let running = client::daemon_running();
+                    v["daemon"] = json!(running);
+                    if !running {
+                        daemon_checked = None;
+                        daemon_outdated = false;
+                    } else if daemon_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                        daemon_checked = Some(Instant::now());
+                        daemon_outdated = client::ask_daemon(&json!({"cmd": "info"}), Duration::from_secs(2))
+                            .is_ok_and(|d| client::unknown_command(&d));
+                    }
+                    v["daemon_outdated"] = json!(daemon_outdated);
                     v
                 } else if !tag.local() && hid::flashing() {
                     json!({"connected": false, "flashing": true, "ok": false, "error": "firmware is being flashed"})
+                } else if tag.local() {
+                    client::direct(&req) // host files: read here, whichever aulad is running
                 } else {
                     client::request(&req)
                 };

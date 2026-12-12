@@ -46,9 +46,9 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 `$XDG_RUNTIME_DIR/aulad.sock` üzerinden JSON satırları kabul eder.
 
 **quill (ayar penceresi, Rust)**: Quickshell'e bağlı olmayan, kendi arayüzü olan ayar programı. Durum (bağlantı, pil,
-mod, renk, tarama hızı), ışık modları ve renk, 16 özel mod yuvasının düzenleyicisi, klavye ayarları (debounce, SOCD,
+mod, renk, tarama hızı), ışık modları ve renk, canlı önizlemeli 16 özel efekt yuvası, klavye ayarları (debounce, SOCD,
 rapid trigger, 4/8/12 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
-üzerinden, çalışmıyorsa klavyeyle doğrudan konuşur. Türkçe ve İngilizce.
+üzerinden, çalışmıyorsa klavyeyle doğrudan konuşur. Arayüz İngilizce.
 
 **gui/quill_gui.py**: eski, basit Tk penceresi (quill'in yerine hâlâ kullanılabilir).
 
@@ -135,13 +135,21 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    quill
    ```
 
-   `quill --page keyboard` gibi bir komutla doğrudan bir sekmede açılır
-   (`status`, `lighting`, `custom`, `keyboard`, `performance`, `app`). Eski Tk penceresi: `python3 gui/quill_gui.py`
+   Pencere İngilizcedir; görünümü elibosley'in F75 Studio ayar penceresinden alınmıştır (açık / koyu tema, masaüstüne
+   uyar ya da Settings bölümünden seçilir). `quill --page typing` gibi bir komutla doğrudan bir bölümde açılır
+   (`overview`, `lighting`, `effects`, `typing`, `performance`, `settings`). Custom effects bölümündeki önizleme
+   firmware'in `fx_custom.c` kodunun aynısıyla hesaplanır. Eski Tk penceresi: `python3 gui/quill_gui.py`
    (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`).
 
-   Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Pencerede "Takınca bu hızı
-   aulad yeniden uygulasın" kutusu açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz)
-   yeniden ayarlar; flash kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
+   quill'i güncellediğinizde 4. adımdaki aulad'ı da yeniden kurup `systemctl --user restart aulad` ile yeniden
+   başlatın. Eski bir aulad çalışıyorsa tanımadığı komutları (saat eşitleme, CPU raporu) pencere klavyeye doğrudan
+   gönderir ve üstte bir uyarı gösterir.
+
+   Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Typing bölümünde "Set again on
+   plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz) yeniden ayarlar; flash
+   kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
+
+   Yazı tipi Inter'dir (SIL Open Font License, `quill/assets/Inter-OFL.txt`).
 
 6. İsteğe bağlı:
    - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`
