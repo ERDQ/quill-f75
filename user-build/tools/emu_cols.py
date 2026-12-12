@@ -131,8 +131,8 @@ w32(LN, 0x12345678)
 call(syms['fx_rs_boot'])
 check(r32(LN) == 0, 'reset clears the lean switch (LN->go)')
 
-def arm_fast(wait=62):
-    usb(0xDE, 0xA9, 2)                                # RAM scan live, settle 2
+def arm_fast(wait=62, settle=2):
+    usb(0xDE, 0xA9, settle)                           # RAM scan live
     usb(0xDE, 0xB8, wait)                             # fast tick, LEDs off
 
 
@@ -146,9 +146,9 @@ def wk(uc, acc, addr, size, v, d):
 def rk(uc, acc, addr, size, v, d):
     if addr == 0x40046000: ev.append(('R', cnt[0]))
 mu.hook_add(UC_HOOK_CODE, ck); mu.hook_add(HW, wk, begin=0x40044000, end=0x4004afff); mu.hook_add(HR2, rk, begin=0x40046000, end=0x40046003)
-def measure(lean):
+def measure(lean, settle=2):
     call(syms['fx_rs_boot']); call(syms['set_fastscan'], 0xff, 0, 0xff)
-    lt(0x80 | (0x10 if lean else 0)); arm_fast(62)
+    lt(0x80 | (0x10 if lean else 0)); arm_fast(62, settle)
     w8(SCAN_FLAG, 0); state['matrix'] = [0] * 15
     for n in range(8):
         state['cyc'] += 48 * 62
@@ -161,8 +161,10 @@ def measure(lean):
             if 'L' in last: lh.append(c - last['L'])
         if k == 'R' and 'H' in last: hr.append(c - last['H'])
         last[k] = c
-    print('lean' if lean else 'old ', 'col high->row read instr', hr[:4], ' col low->next col high', lh[:4])
+    print(('lean' if lean else 'old ') + ' settle %d' % settle, 'col high->row read instr', hr[:4], ' col low->next col high', lh[:4])
     return min(hr) + min(lh)
-o, l = measure(False), measure(True)
-check(l >= o, 'lean: column low to the next column read at least as long as the old RAM pass (%d vs %d instructions)' % (l, o))
+S16 = 8                                               # v106b: the settle the 16 kHz menu speed uses (add_16k S16_SETTLE)
+o, l2, l = measure(False, 2), measure(True, 2), measure(True, S16)
+check(l >= o, 'lean at settle %d (16 kHz): column low to the next column read at least as long as the old RAM pass '
+      'at settle 2 (%d vs %d instructions; lean at settle 2: %d)' % (S16, l, o, l2))
 print('fails:', fails)

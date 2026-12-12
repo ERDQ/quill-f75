@@ -12,6 +12,7 @@ usage: python3 tools/hz16.py [--flash] [--settle N] [wait_us ...]     (default: 
   --settle N  column settle loop count
   --lean      v105b: run the fast tick from RAM (04 DE D5 bit 4, switch 7) for this test; switched back after.
               Starts slow (250 us = ~4 kHz) and steps down: 250 160 121 100 90 83 77 70 66 62 58.
+              Default settle 8 here (v106b: as the 16 kHz menu speed; at 2 a key can also show its neighbour).
 If the keyboard drops off at some wait: replug it, then run  python3 tools/fltread.py  first and send both outputs.
 It stops before a shorter wait once the IRQ took more than 90 % of the CPU (at 62 us that starved USB and the
 keyboard dropped off; a replug brings it back at 4 kHz)."""
@@ -48,7 +49,7 @@ flash = '--flash' in args
 if flash: args.remove('--flash')
 lean = '--lean' in args
 if lean: args.remove('--lean')
-settle = 4 if flash else 2
+settle = 4 if flash else 8 if lean else 2           # v106b: lean at settle 8 like the 16 kHz menu speed
 if '--settle' in args:
     i = args.index('--settle'); settle = int(args[i + 1]); del args[i:i + 2]
 waits = [int(a) for a in args] or ([250, 160, 121, 100, 90, 83, 77, 70, 66, 62, 58] if lean else [77, 70, 66, 62, 58])

@@ -171,9 +171,6 @@ uint32_t lean_src(uint32_t fin)
         "ldr r7, [r1]\\n\\tcmp r7, r6\\n\\tbeq 3f\\n\\t"
         "str r6, [r1]\\n\\tmov r7, lr\\n\\torrs r2, r7\\n"
         "3:\\n\\tadds r1, r1, #4\\n\\tmov r7, lr\\n\\tlsls r7, r7, #1\\n\\tmov lr, r7\\n\\t"
-        "subs r3, r0, #4\\n\\tldr r7, [r3]\\n\\tadds r7, r7, #2\\n\\tmov r3, r12\\n"   /* v105c: after the column goes low, settle + 2 more: */
-        "4:\\n\\tldrh r4, [r3]\\n\\tsubs r7, r7, #1\\n\\tbhi 4b\\n\\t"      /* as long from column low to the next column read */
-                                                         /* as the old RAM pass (v105b: 32 vs 48 instr: 1 then 2) */
         "cmp r0, r11\\n\\tbne 1b\\n\\t"
         "mov r4, r12\\n\\tldrh r4, [r4]\\n\\t"                   /* v105b: flash once more before the pops */
         "pop {r4}\\n\\tmov r12, r4\\n\\t"
