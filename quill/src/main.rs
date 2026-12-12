@@ -1,7 +1,7 @@
 //! quill: settings window for the AULA F75 Max with Quill firmware.
 //!
 //!   quill                 open the window
-//!   quill --page NAME     open it on a section: overview, lighting, effects, typing, performance, settings
+//!   quill --page NAME     open it on a section: overview, lighting, effects, keys, performance, connection, settings
 //!
 //! It talks to aulad over $XDG_RUNTIME_DIR/aulad.sock when the service runs (then the clock, music and Claude page
 //! keep working), otherwise to the keyboard directly through the same code. It never writes firmware and never sends

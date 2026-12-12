@@ -120,11 +120,18 @@ pub fn run(w: &Wired, req: &Value) -> io::Result<Value> {
                 Some(i) if i >= 1 && i < 256 => i as u32,
                 _ => return Ok(err("id must be 1-255")),
             };
-            let ok = proto::select(w, id)?;
-            if ok {
-                state_update(|o| { o.insert("mode".into(), json!(id)); });
+            match proto::select(w, id)? {
+                proto::Select::Done => {
+                    state_update(|o| { o.insert("mode".into(), json!(id)); });
+                    json!({"ok": true, "id": id})
+                }
+                // taken but not yet reported: the next status read shows where it landed
+                proto::Select::Sent => {
+                    state_update(|o| { o.insert("mode".into(), json!(id)); });
+                    json!({"ok": true, "id": id, "confirmed": false})
+                }
+                proto::Select::NoAnswer => json!({"ok": false, "id": id, "error": "the keyboard did not answer the mode change"}),
             }
-            json!({"ok": ok, "id": id})
         }
         "modes" => {
             let lang = match req.get("lang").and_then(|v| v.as_str()) {

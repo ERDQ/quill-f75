@@ -1,4 +1,4 @@
-//! The window: a sidebar of sections (Overview, Lighting, Custom effects, Typing, Performance, Settings) and grouped
+//! The window: a sidebar of sections (Overview, Lighting, Custom effects, Keys, Performance, Connection, Settings) and grouped
 //! setting sections, set as a quiet printed page (see theme.rs).
 
 use crate::backend::{Backend, Tag};
@@ -14,17 +14,19 @@ enum Page {
     Overview,
     Lighting,
     Effects,
-    Typing,
+    Keys,
     Performance,
+    Connection,
     Settings,
 }
 
-const PAGES: [(Page, &str); 6] = [
+const PAGES: [(Page, &str); 7] = [
     (Page::Overview, "Overview"),
     (Page::Lighting, "Lighting"),
     (Page::Effects, "Custom effects"),
-    (Page::Typing, "Typing"),
+    (Page::Keys, "Keys"),
     (Page::Performance, "Performance"),
+    (Page::Connection, "Connection"),
     (Page::Settings, "Settings"),
 ];
 
@@ -157,8 +159,9 @@ impl App {
             page: match page {
                 Some("lighting") => Page::Lighting,
                 Some("custom" | "effects") => Page::Effects,
-                Some("keyboard" | "typing") => Page::Typing,
-                Some("performance") => Page::Performance,
+                Some("keys" | "keyboard" | "typing") => Page::Keys,
+                Some("performance" | "scan") => Page::Performance,
+                Some("connection") => Page::Connection,
                 Some("app" | "settings") => Page::Settings,
                 _ => Page::Overview,
             },
@@ -215,7 +218,7 @@ impl App {
             self.t_status = now;
         }
         let up = self.cable() || self.radio();
-        let fast = matches!(self.page, Page::Typing | Page::Performance | Page::Lighting | Page::Overview);
+        let fast = matches!(self.page, Page::Keys | Page::Performance | Page::Connection | Page::Lighting | Page::Overview);
         // over the radio every read is a round trip through the receiver: slower there
         let every = if fast && !self.radio() { Duration::from_millis(1200) } else { Duration::from_secs(5) };
         if up && now.duration_since(self.t_settings) > every && now > self.quiet_until {
@@ -299,6 +302,9 @@ impl App {
                 }
                 Tag::Select | Tag::Colour | Tag::Clock => {
                     let what = match tag {
+                        // the firmware applies a new effect a moment later, after saving it; aulad
+                        // says confirmed:false when it sent the change but had not seen it yet
+                        Tag::Select if v["confirmed"] == json!(false) => "Lighting effect sent to the keyboard",
                         Tag::Select => "Lighting effect changed",
                         Tag::Colour => "Colour sent to the keyboard",
                         _ => "Keyboard clock set to this computer's time",
@@ -549,20 +555,6 @@ impl App {
                     ui.label(if s["language"] == "tr" { "Turkish" } else { "English" });
                 });
             });
-        }
-
-        theme::card(ui, |ui| {
-            theme::card_head(ui, "Clock", "");
-            theme::row(ui, true, "Keyboard clock", "aulad sets it when the keyboard connects and every 6 hours (30 minutes over 2.4G).", |ui| {
-                if theme::button(ui, !self.be.busy(), "Sync now").clicked() {
-                    self.be.send(Tag::Clock, json!({"cmd": "clock"}));
-                }
-            });
-        });
-
-        if self.info["daemon"] != json!(true) {
-            theme::banner(ui, Kind::Info, "The aulad service is not running",
-                "Quill talks to the keyboard directly. The clock, music cover colour and Claude usage page need aulad: systemctl --user enable --now aulad");
         }
     }
 
@@ -881,8 +873,8 @@ impl App {
         });
     }
 
-    fn page_typing(&mut self, ui: &mut Ui) {
-        self.page_head(ui, "Typing", "How the keyboard reads your keys");
+    fn page_keys(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Keys", "How the keyboard reads your keys");
         if !self.notices(ui, Needs::Any) {
             return;
         }
@@ -894,7 +886,7 @@ impl App {
         let st = self.settings.clone();
 
         theme::card(ui, |ui| {
-            theme::card_head(ui, "Keys", "");
+            theme::card_head(ui, "Key response", "");
             let scan = st["scan_us"].as_f64().unwrap_or(0.0);
             theme::row(ui, true, "Debounce", "How many scan passes a key must hold still before it counts", |ui| {
                 ui.horizontal(|ui| {
@@ -931,7 +923,14 @@ impl App {
                 }
             });
         });
+    }
 
+    /// scan rate card (Performance page): needs the settings read and the cable
+    fn scan_rate_card(&mut self, ui: &mut Ui) {
+        if !self.settings_ok() {
+            return;
+        }
+        let st = self.settings.clone();
         if !self.radio() {
             theme::card(ui, |ui| {
                 theme::card_head(ui, "Scan rate", "The keyboard starts at 4 kHz every time it powers up (firmware v98 and later).");
@@ -965,30 +964,14 @@ impl App {
                 });
             });
         }
-
-        theme::card(ui, |ui| {
-            theme::card_head(ui, "Connection", "");
-            let cur = st["connection"].as_str().unwrap_or("switch").to_string();
-            let now = text::connection_now(st["connection_now"].as_str().unwrap_or("?"));
-            let sw = text::connection_now(st["switch"].as_str().unwrap_or("?"));
-            theme::row(ui, true, "Use", &format!("Now: {now}. The switch on the keyboard is at {sw}."), |ui| {
-                let names: Vec<&str> = text::CONN.iter().map(|c| c.1).collect();
-                let i = text::CONN.iter().position(|c| c.0 == cur);
-                if let Some(n) = theme::segmented(ui, "conn", &names, i, !self.be.busy()) {
-                    self.confirm = Some(Confirm::Connection(text::CONN[n].0.into()));
-                }
-            });
-            if st["pending"].as_bool() == Some(true) {
-                ui.label(theme::small(ui, "The keyboard is saving the change…"));
-            }
-        });
     }
 
     fn page_performance(&mut self, ui: &mut Ui) {
-        self.page_head(ui, "Performance", "Measured on the keyboard itself");
+        self.page_head(ui, "Performance", "Scan rate, and what the keyboard measures about itself");
         if !self.notices(ui, Needs::Cable) {
             return;
         }
+        self.scan_rate_card(ui);
         let p = theme::pal(ui);
         let lat = self.settings["latency"].clone();
         theme::card(ui, |ui| {
@@ -1071,8 +1054,42 @@ impl App {
         });
     }
 
+    fn page_connection(&mut self, ui: &mut Ui) {
+        self.page_head(ui, "Connection", "How the keyboard is linked to this computer");
+        self.notices(ui, Needs::Nothing);
+        let i = self.info.clone();
+        let yes = |b: &Value| if b.as_bool() == Some(true) { "Yes" } else { "No" };
+        if self.settings_ok() {
+            let st = self.settings.clone();
+            theme::card(ui, |ui| {
+                theme::card_head(ui, "Link", "");
+                let cur = st["connection"].as_str().unwrap_or("switch").to_string();
+                let now = text::connection_now(st["connection_now"].as_str().unwrap_or("?"));
+                let sw = text::connection_now(st["switch"].as_str().unwrap_or("?"));
+                theme::row(ui, true, "Use", &format!("Now: {now}. The switch on the keyboard is at {sw}."), |ui| {
+                    let names: Vec<&str> = text::CONN.iter().map(|c| c.1).collect();
+                    let i = text::CONN.iter().position(|c| c.0 == cur);
+                    if let Some(n) = theme::segmented(ui, "conn", &names, i, !self.be.busy()) {
+                        self.confirm = Some(Confirm::Connection(text::CONN[n].0.into()));
+                    }
+                });
+                if st["pending"].as_bool() == Some(true) {
+                    ui.label(theme::small(ui, "The keyboard is saving the change…"));
+                }
+            });
+        }
+
+        theme::card(ui, |ui| {
+            theme::card_head(ui, "Found on this computer", "");
+            theme::row(ui, true, "Cable", "", |ui| { ui.label(yes(&i["cable"])); });
+            theme::row(ui, false, "2.4G receiver", "", |ui| { ui.label(yes(&i["dongle"])); });
+            theme::row(ui, false, "Flash lock", "", |ui| { ui.label(yes(&i["flash_lock"])); });
+            theme::row(ui, false, "ROM bootloader", "", |ui| { ui.label(yes(&i["rom_mode"])); });
+        });
+    }
+
     fn page_settings(&mut self, ui: &mut Ui) {
-        self.page_head(ui, "Settings", "This window and the aulad service");
+        self.page_head(ui, "Settings", "This window, the keyboard clock and the aulad service");
         self.notices(ui, Needs::Nothing);
         let i = self.info.clone();
         let yes = |b: &Value| if b.as_bool() == Some(true) { "Yes" } else { "No" };
@@ -1094,6 +1111,15 @@ impl App {
         });
 
         theme::card(ui, |ui| {
+            theme::card_head(ui, "Clock", "");
+            theme::row(ui, true, "Keyboard clock", "aulad sets it when the keyboard connects and every 6 hours (30 minutes over 2.4G).", |ui| {
+                if theme::button(ui, !self.be.busy(), "Sync now").clicked() {
+                    self.be.send(Tag::Clock, json!({"cmd": "clock"}));
+                }
+            });
+        });
+
+        theme::card(ui, |ui| {
             theme::card_head(ui, "Service", "");
             theme::row(ui, true, "aulad running", "Keeps the clock, music colour and Claude page up to date", |ui| {
                 ui.label(yes(&i["daemon"]));
@@ -1108,13 +1134,10 @@ impl App {
             }
         });
 
-        theme::card(ui, |ui| {
-            theme::card_head(ui, "Devices", "");
-            theme::row(ui, true, "Cable", "", |ui| { ui.label(yes(&i["cable"])); });
-            theme::row(ui, false, "2.4G receiver", "", |ui| { ui.label(yes(&i["dongle"])); });
-            theme::row(ui, false, "Flash lock", "", |ui| { ui.label(yes(&i["flash_lock"])); });
-            theme::row(ui, false, "ROM bootloader", "", |ui| { ui.label(yes(&i["rom_mode"])); });
-        });
+        if self.info["daemon"] != json!(true) {
+            theme::banner(ui, Kind::Info, "The aulad service is not running",
+                "Quill talks to the keyboard directly. The clock, music cover colour and Claude usage page need aulad: systemctl --user enable --now aulad");
+        }
 
         theme::banner(ui, Kind::Info, "What Quill sends",
             "Quill never writes firmware and never puts the keyboard into ROM mode. It only sends Quill's settings commands \
@@ -1290,8 +1313,9 @@ impl eframe::App for App {
                         Page::Overview => self.page_overview(ui),
                         Page::Lighting => self.page_lighting(ui),
                         Page::Effects => self.page_effects(ui),
-                        Page::Typing => self.page_typing(ui),
+                        Page::Keys => self.page_keys(ui),
                         Page::Performance => self.page_performance(ui),
+                        Page::Connection => self.page_connection(ui),
                         Page::Settings => self.page_settings(ui),
                     }
                 });

@@ -95,18 +95,35 @@ pub fn modes(w: &Wired, lang: Option<u8>) -> io::Result<Option<Value>> {
                    "custom_slots": ncust, "modes": out})))
 }
 
-pub fn select(w: &Wired, id: u32) -> io::Result<bool> {
+/// what became of a mode change
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Select {
+    /// the keyboard reports the new mode
+    Done,
+    /// the keyboard took the request but has not reported the new mode yet (the stock code that switches modes
+    /// also saves the choice to flash, which can keep the main loop busy for a while)
+    Sent,
+    /// the keyboard never answered the request
+    NoAnswer,
+}
+
+pub fn select(w: &Wired, id: u32) -> io::Result<Select> {
     let m = id.saturating_sub(1) as u8;
-    e4(w, 2, m, 0, |_| true)?;
-    for _ in 0..60 {
-        sleep(Duration::from_millis(20));
-        if let Some(i) = e4(w, 0, 0, 0, |r| r[8] == b'M')? {
+    if e4(w, 2, m, 0, |_| true)?.is_none() {
+        return Ok(Select::NoAnswer);
+    }
+    // the switch happens in the firmware's main loop, not in the USB handler: give it up to 3 s
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < until {
+        sleep(Duration::from_millis(40));
+        // a busy keyboard can drop a read now and then; that is not an answer either way
+        if let Ok(Some(i)) = e4(w, 0, 0, 0, |r| r[8] == b'M') {
             if i[11] == m {
-                return Ok(true);
+                return Ok(Select::Done);
             }
         }
     }
-    Ok(false)
+    Ok(Select::Sent)
 }
 
 pub fn custom_read(w: &Wired, slot: u8) -> io::Result<Option<[u8; 48]>> {

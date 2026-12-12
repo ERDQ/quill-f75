@@ -137,8 +137,8 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
 
    Pencere İngilizcedir. Görünümü IBM Plex Serif Medium Italic yazı tipine göre çizilmiş sade, basılı sayfa tarzı bir
    düzendir: kâğıt ve mürekkep renkleri, kutu yerine ince çizgilerle ayrılan bölümler, tek bir vurgu rengi; sayılar ve
-   küçük başlıklar IBM Plex Mono ile yazılır. Açık / koyu tema masaüstüne uyar ya da Settings bölümünden seçilir. `quill --page typing` gibi bir komutla doğrudan bir bölümde açılır
-   (`overview`, `lighting`, `effects`, `typing`, `performance`, `settings`). Custom effects bölümündeki önizleme
+   küçük başlıklar IBM Plex Mono ile yazılır. Açık / koyu tema masaüstüne uyar ya da Settings bölümünden seçilir. `quill --page keys` gibi bir komutla doğrudan bir bölümde açılır
+   (`overview`, `lighting`, `effects`, `keys`, `performance`, `connection`, `settings`). Custom effects bölümündeki önizleme
    firmware'in `fx_custom.c` kodunun aynısıyla hesaplanır. Eski Tk penceresi: `python3 gui/quill_gui.py`
    (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`).
 
@@ -146,7 +146,7 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    başlatın. Eski bir aulad çalışıyorsa tanımadığı komutları (saat eşitleme, CPU raporu) pencere klavyeye doğrudan
    gönderir ve üstte bir uyarı gösterir.
 
-   Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Typing bölümünde "Set again on
+   Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Performance bölümünde "Set again on
    plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz) yeniden ayarlar; flash
    kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
 
