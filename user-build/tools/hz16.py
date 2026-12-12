@@ -6,7 +6,12 @@ back to the stock 4 kHz scan. For every wait it prints what the keyboard measure
   pass/s   ticks that really read the matrix (the rest were skipped: main loop still busy with the last pass)
   IRQ %    CPU share of that IRQ, avg / max IRQ time in us
 Nothing is saved: a replug also brings back 4 kHz. If the keyboard stops answering at some wait, replug it.
-usage: python3 tools/hz16.py [wait_us ...]     (default: 77 70 66 62 = ~12, 14, 15, 16 kHz)"""
+usage: python3 tools/hz16.py [--flash] [--settle N] [wait_us ...]     (default: 77 70 66 62 58 = ~12 to 17 kHz)
+  --flash     scan from flash with the flash accelerator on (04 DE A9 byte 6 = 4, v95) instead of from RAM with it
+              off: everything in the IRQ and the main loop runs faster. Default settle 4 here (else 2).
+  --settle N  column settle loop count
+It stops before a shorter wait once the IRQ took more than 90 % of the CPU (at 62 us that starved USB and the
+keyboard dropped off; a replug brings it back at 4 kHz)."""
 import os, struct, sys, time
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -35,17 +40,28 @@ def cpu(reset):
     return struct.unpack_from('<7I', o, 4)        # elapsed us, isr n, isr sum, isr max, scan n, scan sum, skips
 
 
-waits = [int(a) for a in sys.argv[1:]] or [77, 70, 66, 62]
-tx(0xDE, 0xA9, 2, tag=b'RS')                       # RAM scan live, settle 2 (as the menu's 12 kHz)
-print(' wait   tick/s   pass/s  skipped   IRQ %%  avg us  max us')
+args = sys.argv[1:]
+flash = '--flash' in args
+if flash: args.remove('--flash')
+settle = 4 if flash else 2
+if '--settle' in args:
+    i = args.index('--settle'); settle = int(args[i + 1]); del args[i:i + 2]
+waits = [int(a) for a in args] or [77, 70, 66, 62, 58]
+tx(0xDE, 0xA9, settle, 4 if flash else 0, tag=b'RS')   # scan live: RAM (as the menu's 12 kHz) or flash + accelerator
+print('scan from %s, settle %d' % ('flash, accelerator on' if flash else 'RAM, accelerator off', settle))
+print(' wait   tick/s   pass/s  skipped   IRQ %  avg us  max us')
 try:
     for wt in waits:
         tx(0xDE, 0xB8, wt, 0, tag=b'RS')           # fast tick: wait wt us, LEDs off
         time.sleep(0.3); cpu(True); time.sleep(3.0)
         el, n, s, mx, sn, ss, sk = cpu(False)
         if not el: continue
+        load = 100.0 * s / el
         print('%4d  %7.0f  %7.0f  %7.0f  %5.1f  %6.1f  %6d' % (wt, n * 1e6 / el, (n - sk) * 1e6 / el, sk * 1e6 / el,
-              100.0 * s / el, s / n if n else 0, mx))
+              load, s / n if n else 0, mx))
+        if load > 90:
+            print('IRQ over 90 %: stopping here, shorter waits would starve USB')
+            break
 finally:
     try:
         tx(0xDE, 0xA0, tag=b'RS')                  # fast tick and RAM scan off: stock 4 kHz
