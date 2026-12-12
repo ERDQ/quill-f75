@@ -1,17 +1,13 @@
-//! Look of the window: the type scale and grouped-settings layout of F75 Studio (elibosley/aula-f75-max,
-//! ui/hardware.css "settings-window refinement"), redrawn with egui. The default colours are Catppuccin Macchiato
-//! (MIT) with Peach as the accent; Studio's own light and dark palettes can be picked in Settings.
-//! Text is Maple Mono NF CN ExtraBold, read from the fonts installed on the system (it is not bundled: the CN
-//! build is large). Without it the window falls back to Inter (SIL Open Font License, assets/Inter-OFL.txt).
+//! Look of the window: the palette, type scale and grouped-settings layout of F75 Studio (elibosley/aula-f75-max,
+//! ui/hardware.css "settings-window refinement"), redrawn with egui. Light and dark follow the desktop unless the
+//! user picks one. Text is Inter (SIL Open Font License, assets/Inter-OFL.txt).
 
 use eframe::egui::{
     self, epaint::text::VariationCoords, vec2, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, FontTweak, Frame, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Theme,
     Ui, Vec2, Visuals, Widget,
 };
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// one appearance: the Studio CSS variables
 #[derive(Clone, Copy)]
@@ -73,116 +69,8 @@ pub const DARK: Pal = Pal {
     warn_text: hex(0xf0ddb0),
 };
 
-/// Catppuccin Macchiato, accent Peach (https://catppuccin.com/palette)
-pub const MACCHIATO: Pal = Pal {
-    bg: hex(0x1e2030),           // mantle
-    surface: hex(0x24273a),      // base
-    raised: hex(0x363a4f),       // surface0
-    hover: hex(0x494d64),        // surface1
-    line: hex(0x363a4f),         // surface0
-    control_line: hex(0x6e738d), // overlay0
-    text: hex(0xcad3f5),         // text
-    muted: hex(0xa5adcb),        // subtext0
-    accent: hex(0xf5a97f),       // peach
-    on_accent: hex(0x181926),    // crust
-    danger: hex(0xed8796),       // red
-    danger_bg: hex(0x3d3145),    // base with a little red
-    ok: hex(0xa6da95),           // green
-    warn_bg: hex(0x3c3c45),      // base with a little yellow
-    warn_text: hex(0xeed49f),    // yellow
-};
-
-/// the dark half of the window is Macchiato (true) or Studio dark (false)
-static MACCHIATO_ON: AtomicBool = AtomicBool::new(true);
-
-fn pal_of(dark: bool) -> Pal {
-    match (dark, MACCHIATO_ON.load(Ordering::Relaxed)) {
-        (false, _) => LIGHT,
-        (true, true) => MACCHIATO,
-        (true, false) => DARK,
-    }
-}
-
 pub fn pal(ui: &Ui) -> Pal {
-    pal_of(ui.visuals().dark_mode)
-}
-
-/// the palette in use, outside a Ui
-pub fn current(ctx: &egui::Context) -> Pal {
-    pal_of(ctx.global_style().visuals.dark_mode)
-}
-
-/// "macchiato" (also the default), "light" or "dark"
-pub fn set_look(ctx: &egui::Context, look: &str) {
-    let mac = !matches!(look, "light" | "dark");
-    MACCHIATO_ON.store(mac, Ordering::Relaxed);
-    ctx.set_visuals_of(Theme::Dark, visuals(Theme::Dark, pal_of(true)));
-    ctx.set_theme(if look == "light" { egui::ThemePreference::Light } else { egui::ThemePreference::Dark });
-}
-
-const MAPLE: &str = "Maple Mono NF CN";
-
-/// the font file in use and its name, for Settings
-static FONT: OnceLock<(String, Option<PathBuf>)> = OnceLock::new();
-
-pub fn font_in_use() -> &'static (String, Option<PathBuf>) {
-    FONT.get_or_init(|| match find_maple() {
-        Some(p) => (format!("{MAPLE} ExtraBold"), Some(p)),
-        None => ("Inter (Maple Mono NF CN ExtraBold is not installed)".into(), None),
-    })
-}
-
-/// QUILL_FONT=/path/to/font.ttf wins; then fontconfig; then a look through the usual font folders
-fn find_maple() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("QUILL_FONT").map(PathBuf::from) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = std::process::Command::new("fc-match")
-        .args(["-f", "%{family}\t%{style}\t%{file}", &format!("{MAPLE}:style=ExtraBold")])
-        .output();
-    if let Ok(o) = out {
-        let s = String::from_utf8_lossy(&o.stdout).to_string();
-        let mut it = s.splitn(3, '\t');
-        if let (Some(fam), Some(style), Some(file)) = (it.next(), it.next(), it.next()) {
-            // fc-match always answers with some font: take it only if it is really the one asked for
-            let fam_ok = fam.split(',').any(|f| f.trim() == MAPLE);
-            let style_ok = style.split(',').any(|s| s.trim().eq_ignore_ascii_case("ExtraBold"));
-            if fam_ok && style_ok && Path::new(file).is_file() {
-                return Some(PathBuf::from(file));
-            }
-        }
-    }
-    let mut dirs = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
-    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.insert(0, h.join(".fonts"));
-        dirs.insert(0, h.join(".local/share/fonts"));
-    }
-    if let Some(d) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-        dirs.insert(0, d.join("fonts"));
-    }
-    dirs.iter().find_map(|d| scan(d, 0))
-}
-
-fn scan(dir: &Path, depth: u32) -> Option<PathBuf> {
-    if depth > 4 {
-        return None;
-    }
-    let mut subdirs = Vec::new();
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            subdirs.push(p);
-            continue;
-        }
-        let name: String = p.file_name()?.to_string_lossy().to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
-        // MapleMono-NF-CN-ExtraBold.ttf (not the italic, not the plain or NF-only builds)
-        if name.starts_with("maplemononfcnextrabold.") && (name.ends_with(".ttf") || name.ends_with(".otf")) {
-            return Some(p);
-        }
-    }
-    subdirs.iter().find_map(|d| scan(d, depth + 1))
+    if ui.visuals().dark_mode { DARK } else { LIGHT }
 }
 
 pub fn semibold() -> FontFamily {
@@ -195,28 +83,14 @@ pub fn install(ctx: &egui::Context) {
     let weight = |w: f32| FontTweak { coords: VariationCoords::new([(b"wght", w)]), ..Default::default() };
     fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(INTER).tweak(weight(450.0))));
     fonts.font_data.insert("inter-semibold".into(), Arc::new(FontData::from_static(INTER).tweak(weight(620.0))));
-    let maple = font_in_use().1.as_ref().and_then(|p| std::fs::read(p).ok());
-    if maple.is_none() && font_in_use().1.is_some() {
-        eprintln!("quill: could not read {}, using Inter", font_in_use().1.as_ref().unwrap().display());
-    }
-    // the first font of a family that has a glyph draws it: Maple Mono (one weight for everything) when it is
-    // installed, then Inter, then egui's own fonts for the few symbols neither has
-    let mut base = fonts.families[&FontFamily::Proportional].clone();
-    let (body, heads): (Vec<String>, Vec<String>) = if let Some(bytes) = maple {
-        fonts.font_data.insert("maple".into(), Arc::new(FontData::from_owned(bytes)));
-        (vec!["maple".into(), "inter".into()], vec!["maple".into(), "inter-semibold".into()])
-    } else {
-        (vec!["inter".into()], vec!["inter-semibold".into()])
-    };
-    let with = |first: &[String], rest: &[String]| first.iter().chain(rest).cloned().collect::<Vec<_>>();
-    fonts.families.insert(semibold(), with(&heads, &base));
-    let mono = fonts.families[&FontFamily::Monospace].clone();
-    fonts.families.insert(FontFamily::Monospace, with(&body, &mono));
-    base = with(&body, &base);
-    fonts.families.insert(FontFamily::Proportional, base);
+    // Inter first; egui's own fonts after it for the few symbols Inter lacks
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
+    let mut sb = vec!["inter-semibold".to_string()];
+    sb.extend(fonts.families[&FontFamily::Proportional].iter().skip(1).cloned());
+    fonts.families.insert(semibold(), sb);
     ctx.set_fonts(fonts);
 
-    for (theme, p) in [(Theme::Light, LIGHT), (Theme::Dark, pal_of(true))] {
+    for (theme, p) in [(Theme::Light, LIGHT), (Theme::Dark, DARK)] {
         ctx.set_visuals_of(theme, visuals(theme, p));
         ctx.style_mut_of(theme, |s| {
             use egui::TextStyle::*;
@@ -238,7 +112,6 @@ pub fn install(ctx: &egui::Context) {
             s.spacing.scroll.floating = true;
         });
     }
-    ctx.set_theme(egui::ThemePreference::Dark); // Macchiato until the saved choice is read
 }
 
 fn visuals(theme: Theme, p: Pal) -> Visuals {
@@ -436,13 +309,12 @@ pub fn danger_button(ui: &mut Ui, enabled: bool, text: &str) -> Response {
 pub fn segmented(ui: &mut Ui, id: &str, items: &[&str], current: Option<usize>, enabled: bool) -> Option<usize> {
     let p = pal(ui);
     let font = FontId::proportional(12.5);
+    let pad = 14.0;
     let h = 30.0;
-    let texts: Vec<f32> =
-        items.iter().map(|s| ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.text).size().x)).collect();
-    // 14 px either side of each label, less when the row is narrow (a wide font such as Maple Mono needs it)
-    let room = ui.available_width() - 4.0 - texts.iter().sum::<f32>();
-    let pad = (room / (2.0 * items.len() as f32)).clamp(6.0, 14.0);
-    let widths: Vec<f32> = texts.iter().map(|w| w + pad * 2.0).collect();
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|s| ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.text).size().x) + pad * 2.0)
+        .collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, h), Sense::hover());
     let painter = ui.painter_at(rect.expand(1.0));
