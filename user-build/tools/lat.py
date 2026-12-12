@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""v104: latency switches (04 DE D5). RAM only: every replug / reset turns them all off again.
+usage:  python3 tools/lat.py            read the switches and counters
+        python3 tools/lat.py ack prio   turn on exactly these (others off); names: ack prio prio2 save, or: all, off
+        python3 tools/lat.py reset      zero the counters
+  ack    3: a report that found the endpoint busy goes out the moment the host takes the previous one
+  prio   4: key scan interrupt above USB
+  prio2  4: and every other interrupt + SysTick below USB (with prio)
+  save   5: lighting save (brightness, speed, mode...) waits until 300 ms without a key (2 s at most)"""
+import os, struct, sys, time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+ld = SourceFileLoader("aula_rgb", os.path.expanduser("~/.local/bin/aula-rgb"))
+A = module_from_spec(spec_from_loader("aula_rgb", ld)); ld.exec_module(A)
+BITS = {'ack': 1, 'prio': 2, 'save': 4, 'prio2': 8 | 2}
+w = A.Wired(A.wired_node())
+
+
+def tx(ctl):
+    for _ in range(400):
+        w.set([4, 0xDE, 0, 0, 0xD5, ctl] + [0] * 58); r = bytes(w.get())
+        if r[1] == 0xDE and r[8:10] == b'LT': return r[8:]
+        time.sleep(0.02)
+    raise SystemExit('no reply (firmware without v104 lat?)')
+
+
+args = sys.argv[1:]
+ctl = 0
+if args == ['reset']: ctl = 0x40
+elif args:
+    on = 0
+    for a in args:
+        if a == 'all': on |= 15
+        elif a == 'off': pass
+        elif a in BITS: on |= BITS[a]
+        else: raise SystemExit(__doc__)
+    ctl = 0x80 | on
+o = tx(ctl)
+if ctl: o = tx(0)                     # read back what the keyboard now holds
+on = o[2]
+names = [n for n, b in (('ack', 1), ('prio', 2), ('prio2', 8), ('save', 4)) if on & b]
+print('on:', ' '.join(names) or 'none', '| fastusb', o[5], '| save waiting', o[4])
+ack1, ack2, skip, held, wrote, merged, patched, i0, i2, i4, shpr3 = struct.unpack_from('<11I', o, 8)
+print('ACK resends: EP1 %d  EP2 %d  (skipped, main loop busy: %d)' % (ack1, ack2, skip))
+print('lighting saves held %d, written later %d, merged %d, patched %d' % (held, wrote, merged, patched))
+print('priorities: USB %#04x  scan %#04x  UART %#04x  other %#04x  SysTick %#04x'
+      % ((i0 >> 8) & 0xff, i4 >> 24, i2 & 0xff, i0 & 0xff, shpr3 >> 24))
