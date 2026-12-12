@@ -26,7 +26,7 @@
 #define STRIP 8
 #define SBUF  ((uint16_t *)0x20005000)                  /* 128 x 16 RGB565 strip (4 KB, free RAM) */
 #define UI    ((ui_t *)0x20006000)
-#define UI_MAGIC 0x5549494Bu                            /* bump when ui_t changes */
+#define UI_MAGIC 0x5549494Cu                            /* bump when ui_t changes */
 
 typedef struct {
     uint32_t magic;
@@ -87,7 +87,10 @@ typedef struct {
     uint32_t pr_sum[3], pr_n;           /* v53 diag: t_ev -> fx_key end, -> 0x390c return, -> sent */
     uint8_t usr[4];                     /* v53 diag: flush a70 result 0 / 1 / other, sends by stock 0x2e2 */          /* v52: hand the report to USB right after the key events (1) or in 0x2e2 (0) */
     uint8_t lkm[16];                    /* v43: per column, some key still locked (eager debounce) */  /* v41: knob steps waiting for the stock decoder (+ / -) */   /* v23: main-loop parts: 44c, db8e, 45e4, 194, 2e2, menu+display */
+    uint32_t t_sh, sh_skips;            /* v77: when the shadow pass was last completed; ticks that skipped the scan */
+    uint32_t kt;                        /* v77: when the knob pins last changed (knob debounce in us, not in ticks) */
 } ui_t;
+_Static_assert(sizeof(ui_t) <= 0x400, "ui_t runs into MU at 0x20006400");
 
 enum { D_STATUS = 1, D_CLOCK = 2, D_CARD = 4, D_ALL = 0x80 };
 enum { POP_NONE, POP_MODE, POP_CAPS };
@@ -1145,7 +1148,8 @@ static void set_scan_k(int k)
    (patched at 0x21f2): knob_now replays one queued step as a clean rest -> middle -> rest sequence, calling the
    decoder enough times for its stability count (0x2212 = 3), so the stock knob action runs once per step. */
 #define KNOB_PORT (*(volatile uint32_t *)0x40044000)
-#define KNOB_STAB_TICKS 4                                   /* equal samples in a row (~2 ms) */
+#define KNOB_STAB_US 1000                                   /* v77: pins unchanged this long; was 4 LED ticks, ~1 ms
+                                                              at 4K but much shorter at 8K / 12K */
 static uint8_t knob_raw(void) { uint32_t v = KNOB_PORT; return (uint8_t)(((v >> 2) & 1) | ((v >> 3) & 1) << 1); }
 uint32_t fx_knob_pins(void)
 {
@@ -1156,8 +1160,9 @@ static void knob_tick(void)                                 /* scan interrupt */
 {
     uint8_t v = knob_raw();
     if (!UI->kinit) { UI->kraw = UI->kstab = v; UI->kvirt = (v == 1 || v == 2) ? 3 : v; UI->kinit = 1; return; }
-    if (v != UI->kraw) { UI->kraw = v; UI->kcnt = KNOB_STAB_TICKS; return; }
-    if (!UI->kcnt || --UI->kcnt) return;
+    if (v != UI->kraw) { UI->kraw = v; UI->kcnt = 1; UI->kt = now_us(); return; }
+    if (!UI->kcnt || now_us() - UI->kt < KNOB_STAB_US) return;
+    UI->kcnt = 0;
     uint8_t o = UI->kstab; UI->kstab = v;
     int d = (o == 3 && v == 2) || (o == 0 && v == 1) ? 1 : (o == 3 && v == 1) || (o == 0 && v == 2) ? -1 : 0;
     if (d) { int q = UI->kq + d; if (q > 24) q = 24; if (q < -24) q = -24; UI->kq = (int8_t)q; }
@@ -1350,22 +1355,59 @@ uint32_t ramscan_src(volatile uint8_t *sh, uint32_t *rawk, uint32_t settle, cons
     return changed;
 }
 __attribute__((section(".text.zramscan_end"))) void ramscan_end(void) {}
+/* v77: the same pass for flash, all 15 columns unrolled: port, bit and index are constants, so there is no loop, no
+   table, no port select and nothing spilled to the stack (~40 instead of ~65 instructions a column). Same pins, same
+   order, same settle, same cache and decode as ramscan_src. */
+#define FLASH_COL(c, port, bitv) do {                                                         \
+        volatile uint32_t *p_ = (volatile uint32_t *)(port);                                   \
+        p_[0x24 / 4] = (bitv);                                                                 \
+        uint32_t n_ = settle;                                                                  \
+        __asm volatile(".syntax unified\n1: subs %0, %0, #1\n\tbhi 1b\n\t.syntax divided" : "+l"(n_) :: "cc"); \
+        uint32_t b_ = *(volatile uint32_t *)0x40046000, d_ = *(volatile uint32_t *)0x4004a000,  \
+                 a_ = *(volatile uint32_t *)0x40044000;                                        \
+        p_[0x28 / 4] = (bitv);                                                                 \
+        uint32_t k_ = (b_ & 0x8C000u) | ((a_ & 0xC0000u) << 2) | ((d_ & 0x80000u) << 4);        \
+        if (k_ != rawk[c]) {                                                                   \
+            rawk[c] = k_;                                                                      \
+            sh[c] = (uint8_t)(((b_ >> 14) & 1) | (((b_ >> 15) & 1) << 1) | (((b_ >> 19) & 1) << 2) | \
+                              (((d_ >> 19) & 1) << 3) | (((a_ >> 19) & 1) << 4) | (((a_ >> 18) & 1) << 5)); \
+            changed |= 1u << (c);                                                              \
+        }                                                                                      \
+    } while (0)
+static uint32_t __attribute__((noinline)) flashscan(volatile uint8_t *sh, uint32_t *rawk, uint32_t settle)
+{
+    uint32_t changed = 0;
+    *(volatile uint32_t *)(0x40044000 + 0x28) = 0xf0; *(volatile uint32_t *)(0x40048000 + 0x28) = 0x43ff;   /* all low */
+    FLASH_COL(0, 0x40044000, 0x10);   FLASH_COL(1, 0x40044000, 0x20);   FLASH_COL(2, 0x40048000, 0x1);
+    FLASH_COL(3, 0x40048000, 0x2);    FLASH_COL(4, 0x40048000, 0x4);    FLASH_COL(5, 0x40048000, 0x8);
+    FLASH_COL(6, 0x40044000, 0x40);   FLASH_COL(7, 0x40044000, 0x80);   FLASH_COL(8, 0x40048000, 0x10);
+    FLASH_COL(9, 0x40048000, 0x20);   FLASH_COL(10, 0x40048000, 0x40);  FLASH_COL(11, 0x40048000, 0x80);
+    FLASH_COL(12, 0x40048000, 0x4000); FLASH_COL(13, 0x40048000, 0x100); FLASH_COL(14, 0x40048000, 0x200);
+    return changed;
+}
+static void rawk_forget(void) { for (int c = 0; c < 16; c++) UI->rawk[c] = 0xffffffffu; }
 static void ramscan_init(void)
 {
     const uint8_t *s = (const uint8_t *)((uint32_t)ramscan_src & ~1u), *e = (const uint8_t *)((uint32_t)ramscan_end & ~1u);
     uint32_t n = (uint32_t)(e - s);
     UI->ramok = 0;
+    rawk_forget();                                       /* v77: the flash copy uses the same cache */
     if (!RAMSCAN_ENABLE) return;                         /* v57: off until RAM execution is proven on this chip */
     if (e <= s || n > RAMSCAN_MAX) return;
     uint8_t *d = (uint8_t *)RAMSCAN_AT;
     for (uint32_t i = 0; i < n; i++) d[i] = s[i];
-    for (int c = 0; c < 16; c++) UI->rawk[c] = 0xffffffffu;
     UI->ramok = 1;
 }
+/* v77: a whole pass in one call. Without the RAM copy (RAMSCAN_ENABLE 0, the default) flashscan does it from flash:
+   no calls, no tables, and a column is only decoded when its port bits changed, so a pass needs far fewer
+   instructions than 15 x (fast_read + raw_seen + the fx_scantick loop). The LED IRQ keeps every
+   LED timer stopped while it runs, so its length adds straight onto each LED row and each scan period: the shorter
+   it is, the faster the real scan rate and the more CPU is left for the main loop (key events, effects, screen). */
 static void ram_pass(void)
 {
-    uint32_t ch = ((uint32_t (*)(volatile uint8_t *, uint32_t *, uint32_t, const uint16_t *))(RAMSCAN_AT | 1))
-                  (UI->sh, UI->rawk, UI->settle, COLBIT);
+    uint32_t ch = UI->ramok ? ((uint32_t (*)(volatile uint8_t *, uint32_t *, uint32_t, const uint16_t *))(RAMSCAN_AT | 1))
+                              (UI->sh, UI->rawk, UI->settle, COLBIT)
+                            : flashscan(UI->sh, UI->rawk, UI->settle);
     if (ch) {
         uint32_t t = now_us() | 1;
         for (int c = 0; c < 15; c++) if ((ch >> c) & 1) {
@@ -1373,9 +1415,16 @@ static void ram_pass(void)
         }
     }
     UI->sh_full = 1;
-    if (!UI->t_ready) UI->t_ready = now_us();
+    UI->t_sh = now_us();
+    if (!UI->t_ready) UI->t_ready = UI->t_sh;
     if (!SCAN_FLAG) publish();
 }
+/* v77: at 8K / 12K the main loop often has not taken the last pass yet when the next LED tick comes. Scanning again
+   then only refreshes the waiting copy, and it takes CPU time from the main loop, which is the part that is behind.
+   So at 8K / 12K, while a full pass is waiting and it is younger than SH_FRESH_US (about one 4K scan period), the
+   scan is skipped on that tick (the LED row still runs). The copy the main loop gets is then never older than at 4K;
+   while the main loop keeps up, every tick scans as before. 4K is not affected. */
+#define SH_FRESH_US 200
 void fx_scantick(void)
 {
     if (UI->magic != UI_MAGIC) {                          /* before ui_init: stock behaviour */
@@ -1395,17 +1444,24 @@ void fx_scantick(void)
     }
     int k = UI->scan_k; if (k < 1 || k > 15) k = 1;
     int c = UI->sh_col; if (c > 14) c = 0;
+    if (UI->scan8 && UI->sh_full && SCAN_FLAG && c == 0 && now_us() - UI->t_sh < SH_FRESH_US) {   /* v77 */
+        UI->sh_skips++;
+        return;
+    }
     if (UI->fast) fast_setup();
-    if (UI->fast && UI->ramok && k == 15 && c == 0) {    /* v56: whole pass from RAM */
+    int whole = UI->fast && k == 15 && c == 0;            /* v56 / v77: whole pass in one call (RAM or flash) */
+    if (whole) {
         ram_pass();
         k = 0;
     }
     while (k-- > 0) {
         UI->sh[c] = UI->fast ? fast_read(c) : read_col(c);
+        UI->rawk[c] = 0xffffffffu;                        /* v77: ramscan_src's cache no longer matches sh[c] */
         if (++c >= 15) {
             c = 0;
             UI->sh_full = 1;
-            if (!UI->t_ready) UI->t_ready = now_us();
+            UI->t_sh = now_us();
+            if (!UI->t_ready) UI->t_ready = UI->t_sh;
             if (!SCAN_FLAG) publish();
             break;
         }
@@ -1413,7 +1469,7 @@ void fx_scantick(void)
     UI->sh_col = (uint8_t)c;
     if (UI->fast && UI->verify) {                         /* self-check one column per tick against the stock reader */
         int vc = UI->vcol; if (vc > 14) vc = 0;
-        uint8_t a = UI->ramok ? UI->sh[vc] : fast_read(vc);
+        uint8_t a = whole ? UI->sh[vc] : fast_read(vc);
         SCAN_COL = (uint8_t)vc;
         uint8_t b = (uint8_t)((uint32_t (*)(void))(0x3afc | 1))();
         UI->v_checks++; if (a != b) UI->v_miss++;
@@ -1708,18 +1764,25 @@ static void usb_flush(void)
 }
 /* 04 E1 [A1 on / A0 off] [A5 reset]: 'U' 'S' fastusb, then per stat (event->armed, armed->ACK) n avg max (u32) and
    6 counts (u16): <0.25 0.25-0.5 0.5-1 1-2 2-5 >=5 ms */
-/* v54: the LED row timer (CT16B 0x40006000, MR0 = 255, IRQ = one LED row + one full key scan) and the three PWM
-   timers all count 1 MHz (prescaler 23). Prescaler 11 runs the whole LED engine twice as fast: same duty cycles
-   (same brightness), rows refreshed twice as often, key scan every 128 us instead of 256 us. */
-static const uint32_t LEDTMR[4] = { 0x40006000, 0x40002000, 0x40004000, 0x4000a000 };
+/* v54: the LED row timer (CT16B 0x40006000, MR0 = 255, IRQ = one LED row + one full key scan) and the PWM timers
+   all run with prescaler 23. A smaller prescaler runs the whole LED engine faster: same duty cycles, rows refreshed
+   more often, key scan more often.
+   v77: there are FOUR PWM timers, not three. Stock init 0x8c6e sets prescaler 23 on 0x40000000 too, and the LED IRQ
+   0x60f4 stops, clears and restarts 0x40000000 together with the others on every row (0x8c00 / 0x8d42 set its
+   match outputs). Up to v76 it kept its stock speed at 8K, so the LEDs on its channels got a PWM period twice as long
+   as the row they are lit in: their brightness was cut / clipped and colours mixed wrong (the 8K "visual errors").
+   Note the IRQ stops every LED timer while it runs, so a scan period is (MR0 + 1) counts + the IRQ's own length:
+   the label (4K / 8K / 12K) is the count part only; the real rate is lower and the IRQ length decides it. */
+static const uint32_t LEDTMR[5] = { 0x40006000, 0x40000000, 0x40002000, 0x40004000, 0x4000a000 };
+static const uint8_t SCAN_PRE[3] = { 23, 11, 7 };   /* scan8 = 0 (4K), 1 (8K), 2 (12K) */
 static void scan8_apply(void)
 {
     if (UI->magic != UI_MAGIC) return;
-    uint32_t p = UI->scan8 ? 11 : 23;
-    for (int i = 0; i < 4; i++) {
+    uint32_t p = SCAN_PRE[UI->scan8 < 3 ? UI->scan8 : 0];
+    for (int i = 0; i < 5; i++) {
         volatile uint32_t *pre = (volatile uint32_t *)(LEDTMR[i] + 8);
         uint32_t v = *pre;
-        if ((v == 11 || v == 23) && v != p) *pre = p;     /* only our two known values (a sleeping timer is left alone) */
+        if ((v == 23 || v == 11 || v == 7) && v != p) *pre = p;   /* only our known values (a sleeping timer is left alone) */
     }
 }
 static void usb_report(volatile uint8_t *o, int sw, int reset)
@@ -1727,7 +1790,7 @@ static void usb_report(volatile uint8_t *o, int sw, int reset)
     ui_init();
     if (sw == 0xA1 || sw == 0xA0) UI->fastusb = sw == 0xA1;
     int s8 = USBPKT[6];                                   /* request byte 6 */
-    if (s8 == 0xA8 || s8 == 0xA4) { UI->scan8 = s8 == 0xA8; scan8_apply(); }
+    if (s8 == 0xA4 || s8 == 0xA8 || s8 == 0xAC) { UI->scan8 = (uint8_t)((s8 - 0xA4) / 4); scan8_apply(); }   /* 4K / 8K / 12K */
     o[0] = 'U'; o[1] = 'S'; o[2] = UI->fastusb; o[3] = UI->scan8;
     for (int i = 0; i < 2; i++) {
         volatile uint8_t *p = o + 4 + i * 24;
@@ -1763,12 +1826,14 @@ void fx_ledirq(void)
     uint32_t d = now_us() - t;
     UI->cp_isr_sum += d; UI->cp_isr_n++; if (d > UI->cp_isr_max) UI->cp_isr_max = d;
 }
-/* 04 DF [A5 reset]: 'C' 'P', then window us, LED IRQ n / sum / max, fx_scan n / sum (u32) */
+/* 04 DF [A5 reset]: 'C' 'P', then window us, LED IRQ n / sum / max, fx_scan n / sum, v77: LED ticks that skipped
+   the key scan (u32) */
 static void cpu_report(volatile uint8_t *o, int reset)
 {
     ui_init();
-    uint32_t v[6] = { now_us() - UI->cp_t0, UI->cp_isr_n, UI->cp_isr_sum, UI->cp_isr_max, UI->cp_scan_n, UI->cp_scan_sum };
+    uint32_t v[7] = { now_us() - UI->cp_t0, UI->cp_isr_n, UI->cp_isr_sum, UI->cp_isr_max, UI->cp_scan_n, UI->cp_scan_sum,
+                      UI->sh_skips };
     o[0] = 'C'; o[1] = 'P';
-    for (int i = 0; i < 6; i++) for (int b = 0; b < 4; b++) o[4 + i * 4 + b] = (uint8_t)(v[i] >> (8 * b));
-    if (reset) { UI->cp_isr_sum = UI->cp_isr_n = UI->cp_isr_max = UI->cp_scan_sum = UI->cp_scan_n = 0; UI->cp_t0 = now_us(); }
+    for (int i = 0; i < 7; i++) for (int b = 0; b < 4; b++) o[4 + i * 4 + b] = (uint8_t)(v[i] >> (8 * b));
+    if (reset) { UI->cp_isr_sum = UI->cp_isr_n = UI->cp_isr_max = UI->cp_scan_sum = UI->cp_scan_n = UI->sh_skips = 0; UI->cp_t0 = now_us(); }
 }

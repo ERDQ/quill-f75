@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Quill F75 firmware patch: builds the Quill image from the user's own copy of AULA's stock v1.10 firmware.
 
-The repository carries no AULA code: firmware/quill-f75-v76.qpatch holds only the bytes Quill changes. The stock
+The repository carries no AULA code: firmware/quill-f75-v77.qpatch holds only the bytes Quill changes. The stock
 image comes from AULA's own Windows firmware updater for the F75 Max ("F75MAX firmware.exe"), which embeds it as
 resource RCDATA 4000; the community Fn / Right-Ctrl fixed updater works too (its two-byte change is undone).
 
     python3 installer/fwpatch.py stock UPDATER.exe|IMAGE.bin      check it and save it as firmware/stock-v1.10.bin
-    python3 installer/fwpatch.py build                            stock + patch -> firmware/quill-f75-v76.bin
+    python3 installer/fwpatch.py build                            stock + patch -> firmware/quill-f75-v77.bin
     python3 installer/fwpatch.py make STOCK.bin QUILL.bin OUT     (maintainers) write a new patch file
 
 Patch file: "QPF1", sha256(stock), sha256(result), then zlib of runs (u32 offset, u32 length, bytes).
@@ -17,8 +17,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.normpath(os.path.join(HERE, '..', 'firmware'))
 STOCK_SHA = 'a7d458754f3cc3aed7c8956f854148e081bc63f524da230a8ea8d3b3b3a4b5e9'
 STOCK_FILE = os.path.join(FW_DIR, 'stock-v1.10.bin')
-QUILL_FILE = os.path.join(FW_DIR, 'quill-f75-v76.bin')
-PATCH_FILE = os.path.join(FW_DIR, 'quill-f75-v76.qpatch')
+QUILL_FILE = os.path.join(FW_DIR, 'quill-f75-v77.bin')
+PATCH_FILE = os.path.join(FW_DIR, 'quill-f75-v77.qpatch')
 SIZE = 0x40000
 FN_FIX = ((0x13cdd, 0xe6, 0xaf), (0x13ce5, 0xaf, 0xe4))     # (offset, stock, community Fn/Ctrl fix)
 
@@ -141,7 +141,7 @@ def apply(stock, patch):
 
 
 def build():
-    """firmware/quill-f75-v76.bin from the saved stock image and the patch"""
+    """firmware/quill-f75-v77.bin from the saved stock image and the patch"""
     try:
         stock = open(STOCK_FILE, 'rb').read()
     except OSError:
