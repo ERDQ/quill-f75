@@ -135,8 +135,8 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    quill
    ```
 
-   Pencere İngilizcedir; görünümü elibosley'in F75 Studio ayar penceresinden alınmıştır (açık / koyu tema, masaüstüne
-   uyar ya da Settings bölümünden seçilir). `quill --page typing` gibi bir komutla doğrudan bir bölümde açılır
+   Pencere İngilizcedir; düzeni elibosley'in F75 Studio ayar penceresinden alınmıştır. Renkler varsayılan olarak
+   Catppuccin Macchiato'dur (vurgu rengi Peach); Settings bölümünden Studio'nun açık ya da koyu teması seçilebilir. `quill --page typing` gibi bir komutla doğrudan bir bölümde açılır
    (`overview`, `lighting`, `effects`, `typing`, `performance`, `settings`). Custom effects bölümündeki önizleme
    firmware'in `fx_custom.c` kodunun aynısıyla hesaplanır. Eski Tk penceresi: `python3 gui/quill_gui.py`
    (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`).
@@ -149,7 +149,12 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz) yeniden ayarlar; flash
    kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
 
-   Yazı tipi Inter'dir (SIL Open Font License, `quill/assets/Inter-OFL.txt`).
+   Yazı tipi sistemde kurulu Maple Mono NF CN ExtraBold'dur
+   (https://github.com/subframe7536/maple-font sürümlerindeki `MapleMono-NF-CN` arşivi). Pencere onu `fc-match` ile,
+   bulamazsa `~/.local/share/fonts`, `~/.fonts`, `/usr/share/fonts` ve `/usr/local/share/fonts` altında arar;
+   `QUILL_FONT=/yol/MapleMono-NF-CN-ExtraBold.ttf` ile dosya doğrudan verilebilir. Kurulu değilse paketle gelen
+   Inter kullanılır (SIL Open Font License, `quill/assets/Inter-OFL.txt`). Hangi yazı tipinin kullanıldığı Settings
+   bölümünde görünür.
 
 6. İsteğe bağlı:
    - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`

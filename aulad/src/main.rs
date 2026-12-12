@@ -10,7 +10,7 @@
 //!   aulad custom-get N | custom-set N JSON | custom-delete N | custom-restore
 //!   aulad cpu [--reset]                LED / key scan interrupt load (04 DF)
 //!   aulad clock                        set the keyboard clock now
-//!   aulad prefs [JSON]                 host preferences (scan_on_plug: "8k" | "12k" | null, theme: "light" | "dark" | null)
+//!   aulad prefs [JSON]                 host preferences (scan_on_plug: "8k" | "12k" | null, theme: "macchiato" | "light" | "dark" | null)
 //!   aulad info                         flashing / ROM / cable / receiver, without touching the keyboard
 //!   aulad raw '{"cmd": ...}'          any request as JSON (still only the commands above reach the keyboard)
 //!

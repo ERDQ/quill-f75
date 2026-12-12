@@ -5,7 +5,7 @@ use crate::backend::{Backend, Tag};
 use crate::preview::{self, Preview};
 use crate::text;
 use crate::theme::{self, Icon, Kind, Toggle};
-use eframe::egui::{self, vec2, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, ThemePreference, Ui};
+use eframe::egui::{self, vec2, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, Ui};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -327,13 +327,13 @@ impl App {
     // ------------------------------------------------------------------ frame
 
     fn connection_state(&self) -> (String, Color32, bool) {
-        let p = theme::LIGHT;
+        let p = theme::MACCHIATO;
         if self.flashing() {
             ("Firmware is being flashed".into(), p.danger, false)
         } else if self.cable() {
-            ("Connected by cable".into(), theme::DARK.ok, true)
+            ("Connected by cable".into(), p.ok, true)
         } else if self.radio() {
-            ("Connected through the 2.4G receiver".into(), theme::DARK.ok, true)
+            ("Connected through the 2.4G receiver".into(), p.ok, true)
         } else if self.status["stock_firmware"].as_bool() == Some(true) {
             ("Stock firmware (not Quill)".into(), Color32::from_rgb(0xc9, 0x8a, 0x1b), false)
         } else if self.info.is_null() {
@@ -1088,11 +1088,19 @@ impl App {
                     Some("dark") => 2,
                     _ => 0,
                 };
-                if let Some(n) = theme::segmented(ui, "theme", &["System", "Light", "Dark"], Some(cur), true) {
+                if let Some(n) = theme::segmented(ui, "theme", &["Macchiato", "Studio light", "Studio dark"], Some(cur), true) {
                     let v = [Value::Null, json!("light"), json!("dark")][n].clone();
                     self.prefs["theme"] = v.clone();
                     self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"theme": v}}));
                 }
+            });
+            let (font, path) = theme::font_in_use();
+            let note = match path {
+                Some(p) => p.display().to_string(),
+                None => "Install Maple Mono NF CN, or point QUILL_FONT at its ExtraBold file, then restart Quill".into(),
+            };
+            theme::row(ui, false, "Font", &note, |ui| {
+                ui.add(egui::Label::new(font.as_str()).wrap());
             });
         });
 
@@ -1153,7 +1161,7 @@ impl App {
         };
         let danger = matches!(c, Confirm::Delete(_));
         let mut answer = None;
-        let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
+        let p = theme::current(ctx);
         egui::Modal::new(egui::Id::unique("quill-confirm"))
             .frame(Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::same(22)))
             .show(ctx, |ui| {
@@ -1196,7 +1204,7 @@ impl App {
             self.note = None;
             return;
         }
-        let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
+        let p = theme::current(ctx);
         let alpha = ((4.5 - age) / 0.4).clamp(0.0, 1.0);
         egui::Area::new(egui::Id::unique("quill-toast")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -18.0)).interactable(false).show(ctx, |ui| {
             ui.set_opacity(alpha);
@@ -1218,13 +1226,9 @@ impl App {
         if self.prefs.is_null() {
             return;
         }
-        let want = self.prefs["theme"].as_str().unwrap_or("system").to_string();
+        let want = self.prefs["theme"].as_str().unwrap_or("macchiato").to_string();
         if self.theme_set.as_deref() != Some(&want) {
-            ctx.set_theme(match want.as_str() {
-                "light" => ThemePreference::Light,
-                "dark" => ThemePreference::Dark,
-                _ => ThemePreference::System,
-            });
+            theme::set_look(ctx, &want);
             self.theme_set = Some(want);
         }
     }
