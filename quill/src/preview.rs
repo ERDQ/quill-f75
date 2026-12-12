@@ -275,7 +275,7 @@ impl Preview {
         let h = key * ROWS as f32 + gap * (ROWS as f32 - 1.0) + 24.0;
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, 12.0, Color32::from_rgb(0x16, 0x17, 0x1a));
+        p.rect_filled(rect, 3.0, Color32::from_rgb(0x16, 0x15, 0x13));
         let origin = rect.min + vec2(12.0, 12.0);
         for (i, c) in colours.iter().enumerate() {
             let (x, y) = ((i % W) as f32, (i / W) as f32);

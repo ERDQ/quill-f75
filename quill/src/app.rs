@@ -1,10 +1,10 @@
 //! The window: a sidebar of sections (Overview, Lighting, Custom effects, Typing, Performance, Settings) and grouped
-//! setting cards, laid out like F75 Studio's settings window.
+//! setting sections, set as a quiet printed page (see theme.rs).
 
 use crate::backend::{Backend, Tag};
 use crate::preview::{self, Preview};
 use crate::text;
-use crate::theme::{self, Icon, Kind, Toggle};
+use crate::theme::{self, Kind, Toggle};
 use eframe::egui::{self, vec2, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, ThemePreference, Ui};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -19,13 +19,13 @@ enum Page {
     Settings,
 }
 
-const PAGES: [(Page, &str, Icon); 6] = [
-    (Page::Overview, "Overview", Icon::Overview),
-    (Page::Lighting, "Lighting", Icon::Lighting),
-    (Page::Effects, "Custom effects", Icon::Effects),
-    (Page::Typing, "Typing", Icon::Keyboard),
-    (Page::Performance, "Performance", Icon::Performance),
-    (Page::Settings, "Settings", Icon::Settings),
+const PAGES: [(Page, &str); 6] = [
+    (Page::Overview, "Overview"),
+    (Page::Lighting, "Lighting"),
+    (Page::Effects, "Custom effects"),
+    (Page::Typing, "Typing"),
+    (Page::Performance, "Performance"),
+    (Page::Settings, "Settings"),
 ];
 
 enum Confirm {
@@ -347,8 +347,9 @@ impl App {
         let p = theme::pal(ui);
         ui.horizontal_centered(|ui| {
             ui.add_space(2.0);
-            ui.label(theme::strong("Quill").size(16.0));
-            ui.label(RichText::new("F75").size(16.0).color(p.muted));
+            ui.label(theme::strong("Quill").size(24.0));
+            ui.add_space(2.0);
+            ui.label(theme::small(ui, "for the AULA F75 Max"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::button(ui, !self.flashing(), "Reload").on_hover_text("Read every setting from the keyboard again").clicked() {
                     let past = Instant::now() - Duration::from_secs(60);
@@ -367,7 +368,7 @@ impl App {
                         _ => txt,
                     };
                     ui.label(theme::muted(ui, txt));
-                    theme::dot(ui, col, 3.5);
+                    theme::dot(ui, col, 3.0);
                 }
             });
         });
@@ -375,29 +376,26 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui) {
         let p = theme::pal(ui);
-        ui.add_space(18.0);
+        ui.add_space(26.0);
         ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(theme::small(ui, "Keyboard"));
+            ui.add_space(14.0);
+            ui.label(theme::small(ui, "Contents"));
         });
-        ui.add_space(6.0);
-        for (page, name, icon) in PAGES {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+        ui.add_space(10.0);
+        for (n, (page, name)) in PAGES.into_iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
             let on = self.page == page;
+            let fg = if on { p.accent } else if resp.hovered() { p.text } else { theme::lerp(p.text, p.muted, 0.35) };
             if on {
-                ui.painter().rect_filled(rect, 6.0, p.accent);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(rect, 6.0, p.hover);
+                ui.painter().vline(rect.left() + 1.0, rect.y_range().shrink(8.0), Stroke::new(2.0, p.accent));
             }
-            let fg = if on { p.on_accent } else { p.text };
-            let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 21.0, rect.center().y), egui::Vec2::splat(18.0));
-            theme::icon(ui, ir, icon, fg);
-            let font = if on { egui::FontId::new(13.0, theme::semibold()) } else { egui::FontId::proportional(13.0) };
-            ui.painter().text(egui::pos2(rect.left() + 40.0, rect.center().y), egui::Align2::LEFT_CENTER, name, font, fg);
+            ui.painter().text(egui::pos2(rect.left() + 14.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{:02}", n + 1),
+                theme::mono(11.0), if on { p.accent } else { p.muted });
+            ui.painter().text(egui::pos2(rect.left() + 42.0, rect.center().y - 1.0), egui::Align2::LEFT_CENTER, name,
+                egui::FontId::proportional(16.5), fg);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.page = page;
             }
-            ui.add_space(2.0);
         }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -408,17 +406,18 @@ impl App {
                 "Directly (aulad is not running)"
             };
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.label(theme::small(ui, via));
+                ui.add_space(14.0);
+                ui.add(egui::Label::new(theme::note(ui, via)).wrap());
             });
             let (txt, col, _) = self.connection_state();
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 theme::dot(ui, col, 3.0);
-                ui.add(egui::Label::new(RichText::new(txt).size(12.0)).wrap());
+                ui.add(egui::Label::new(RichText::new(txt).size(13.5)).wrap());
             });
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 ui.label(theme::small(ui, "Connection"));
             });
         });
@@ -427,10 +426,10 @@ impl App {
     fn page_head(&self, ui: &mut Ui, title: &str, sub: &str) {
         ui.heading(title);
         if !sub.is_empty() {
-            ui.add_space(3.0);
-            ui.label(theme::muted(ui, sub));
+            ui.add_space(2.0);
+            ui.label(RichText::new(sub).size(15.0).color(theme::pal(ui).muted));
         }
-        ui.add_space(18.0);
+        ui.add_space(26.0);
     }
 
     /// banners every page shows above its cards; false = the page has nothing to show
@@ -492,44 +491,50 @@ impl App {
             ("Lighting", s["mode_name"].as_str().unwrap_or("—").to_string(),
                 if s["own_colour"].as_bool() == Some(true) { "Effect's own colours".into() } else { s["colour_hex"].as_str().unwrap_or("").to_uppercase() }),
         ];
-        let gap = 14.0;
+        // a 2 x 2 table of readings, ruled like a printed page
+        let gap = 28.0;
         let w = ((ui.available_width() - gap) / 2.0).floor();
-        for pair in tiles.chunks(2) {
-            ui.horizontal(|ui| {
+        let rule = Stroke::new(1.0, p.text.linear_multiply(0.55));
+        for (k, pair) in tiles.chunks(2).enumerate() {
+            let top = ui.cursor().top();
+            ui.painter().hline(ui.max_rect().x_range(), top, if k == 0 { rule } else { Stroke::new(1.0, p.line) });
+            ui.add_space(14.0);
+            let inner = ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for (i, (label, value, sub)) in pair.iter().enumerate() {
-                    Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
-                        ui.set_width(w - 38.0);
-                        ui.set_min_height(86.0);
-                        ui.vertical(|ui| {
+                for (label, value, sub) in pair.iter() {
+                    ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(w);
+                        ui.set_min_height(84.0);
                         ui.label(theme::small(ui, *label));
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             if *label == "Lighting" {
                                 if let Some(c) = s["colour_hex"].as_str().and_then(hex_rgb).filter(|_| s["own_colour"] != json!(true)) {
-                                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                    ui.painter().circle(r.center(), 6.5, rgb(c), Stroke::new(1.0, Color32::from_black_alpha(50)));
+                                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 30.0), Sense::hover());
+                                    ui.painter().circle(r.center(), 6.0, rgb(c), Stroke::new(1.0, p.line));
                                 }
                             }
-                            ui.label(theme::strong(value.as_str()).size(19.0));
+                            let numeric = matches!(*label, "Battery" | "Scan rate");
+                            ui.label(if numeric { theme::figure(value.as_str(), 24.0) } else { theme::strong(value.as_str()).size(25.0) });
                         });
                         if *label == "Battery" {
                             if let Some(b) = battery {
-                                ui.add_space(4.0);
-                                let col = if b <= 15 { p.danger } else { p.ok };
-                                theme::meter(ui, b as f32 / 100.0, w - 38.0, col);
+                                ui.add_space(5.0);
+                                let col = if b <= 15 { p.danger } else { p.text };
+                                theme::meter(ui, b as f32 / 100.0, (w - 40.0).min(220.0), col);
                             }
                         }
-                        ui.add_space(2.0);
-                        ui.label(theme::small(ui, if sub.is_empty() { " " } else { sub.as_str() }));
-                        });
+                        ui.add_space(3.0);
+                        ui.label(theme::note(ui, if sub.is_empty() { " " } else { sub.as_str() }));
                     });
-                    let _ = i;
                 }
             });
-            ui.add_space(gap);
+            let r = inner.response.rect;
+            ui.painter().vline(r.left() + w + gap / 2.0, r.y_range(), Stroke::new(1.0, p.line));
+            ui.add_space(14.0);
         }
-        ui.add_space(2.0);
+        ui.add_space(16.0);
 
         if self.cable() {
             theme::card(ui, |ui| {
@@ -579,10 +584,10 @@ impl App {
                     if items.is_empty() {
                         continue;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     ui.label(theme::small(ui, head));
-                    ui.add_space(4.0);
-                    let cols = ((ui.available_width() + 6.0) / 156.0).floor().max(1.0) as usize;
+                    ui.add_space(2.0);
+                    let cols = ((ui.available_width() + 6.0) / 150.0).floor().max(1.0) as usize;
                     let w = (ui.available_width() - 6.0 * (cols as f32 - 1.0)) / cols as f32;
                     for chunk in items.chunks(cols) {
                         ui.horizontal(|ui| {
@@ -591,24 +596,22 @@ impl App {
                                 let id = m["id"].as_u64().unwrap_or(0);
                                 let on = cur == Some(id);
                                 let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Unnamed");
-                                let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
-                                let (fill, stroke, fg) = if on {
-                                    (p.accent, p.accent, p.on_accent)
+                                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                                let fg = if on { p.accent } else if resp.hovered() { p.text } else { theme::lerp(p.text, p.muted, 0.35) };
+                                let galley = ui.painter().layout_no_wrap(name.to_string(), egui::FontId::proportional(16.0), fg);
+                                let gw = galley.size().x.min(w - 8.0);
+                                let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0 - 1.0);
+                                ui.painter().galley(pos, galley, fg);
+                                if on {
+                                    ui.painter().hline(rect.left()..=rect.left() + gw, rect.bottom() - 3.0, Stroke::new(1.5, p.accent));
                                 } else if resp.hovered() {
-                                    (p.hover, p.control_line, p.text)
-                                } else {
-                                    (p.raised, p.line, p.text)
-                                };
-                                ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-                                let font = if on { egui::FontId::new(12.5, theme::semibold()) } else { egui::FontId::proportional(12.5) };
-                                let galley = ui.painter().layout(name.to_string(), font, fg, w - 20.0);
-                                ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+                                    ui.painter().hline(rect.left()..=rect.left() + gw, rect.bottom() - 3.0, Stroke::new(1.0, p.line));
+                                }
                                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                                     self.be.send(Tag::Select, json!({"cmd": "select", "mode": id}));
                                 }
                             }
                         });
-                        ui.add_space(6.0);
                     }
                 }
             } else {
@@ -727,14 +730,13 @@ impl App {
         ui.horizontal_top(|ui| {
             // slot list
             ui.allocate_ui_with_layout(vec2(200.0, 0.0), Layout::top_down(Align::Min), |ui| {
-                Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
+                {
                     ui.set_width(184.0);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(theme::small(ui, "Slots"));
-                    });
-                    ui.add_space(4.0);
+                    let x = ui.max_rect().x_range();
+                    ui.painter().hline(x, ui.cursor().top(), Stroke::new(1.0, p.text.linear_multiply(0.55)));
+                    ui.add_space(20.0);
+                    ui.label(theme::small(ui, "Slots"));
+                    ui.add_space(6.0);
                     for s in 0..nslots {
                         let d = &self.modes["custom"][s.to_string()];
                         let used = !d.is_null();
@@ -743,29 +745,25 @@ impl App {
                         let (rect, resp) = ui.allocate_exact_size(vec2(184.0, 30.0), Sense::click());
                         let on = self.slot == s;
                         if on {
-                            ui.painter().rect_filled(rect, 6.0, p.accent);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, 6.0, p.hover);
+                            ui.painter().vline(rect.left() + 1.0, rect.y_range().shrink(7.0), Stroke::new(2.0, p.accent));
                         }
-                        let fg = if on { p.on_accent } else if used { p.text } else { p.muted };
-                        ui.painter().text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{}", s + 1),
-                            egui::FontId::proportional(11.0), if on { p.on_accent } else { p.muted });
+                        let fg = if on { p.accent } else if used && resp.hovered() { p.text } else if used { theme::lerp(p.text, p.muted, 0.25) } else { p.muted };
+                        ui.painter().text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{:02}", s + 1),
+                            theme::mono(11.0), if on { p.accent } else { p.muted });
                         if used {
                             let pal = Draft::from_json(d).mode.palette;
                             for (k, c) in pal.iter().enumerate() {
-                                ui.painter().circle_filled(egui::pos2(rect.left() + 31.0 + k as f32 * 6.0, rect.center().y), 3.2, rgb(*c));
+                                ui.painter().circle_filled(egui::pos2(rect.left() + 34.0 + k as f32 * 6.0, rect.center().y), 2.6, rgb(*c));
                             }
                         }
-                        let font = if on { egui::FontId::new(12.5, theme::semibold()) } else { egui::FontId::proportional(12.5) };
-                        let galley = ui.painter().layout(name, font, fg, 120.0);
-                        ui.painter().galley(egui::pos2(rect.left() + 58.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+                        let galley = ui.painter().layout(name, egui::FontId::proportional(15.0), fg, 120.0);
+                        ui.painter().galley(egui::pos2(rect.left() + 62.0, rect.center().y - galley.size().y / 2.0 - 1.0), galley, fg);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.slot = s;
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(4.0);
                         if theme::button(ui, !busy, "Restore backup")
                             .on_hover_text("Writes the slots saved in ~/.config/aula-f75max/custom-modes.json back to the keyboard (flashing firmware empties them).")
                             .clicked()
@@ -773,10 +771,9 @@ impl App {
                             self.be.send(Tag::CustomRestore, json!({"cmd": "custom_restore"}));
                         }
                     });
-                    ui.add_space(4.0);
-                });
+                }
             });
-            ui.add_space(16.0);
+            ui.add_space(28.0);
 
             // editor
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
@@ -786,13 +783,13 @@ impl App {
                         ui.label(theme::title(format!("Slot {}", self.slot + 1)));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (t, c) = if saved.is_null() { ("Empty", p.muted) } else if changed { ("Unsaved changes", p.warn_text) } else { ("Saved", p.ok) };
-                            ui.label(RichText::new(t).size(11.5).color(c));
+                            ui.label(theme::small(ui, t).color(c));
                         });
                     });
                     ui.add_space(10.0);
                     self.preview.show(ui, &self.draft.mode);
                     ui.add_space(4.0);
-                    ui.label(theme::small(ui, "Preview, computed from the firmware's own effect code. Key reactions show on the keyboard only."));
+                    ui.add(egui::Label::new(theme::note(ui, "Preview, computed from the firmware's own effect code. Key reactions show on the keyboard only.")).wrap());
                 });
 
                 let d = &mut self.draft;
@@ -1019,7 +1016,7 @@ impl App {
                     ("Worst", format!("{:.2} ms", ms("max_us"))), ("Keys measured", lat["keys"].to_string())] {
                     ui.vertical(|ui| {
                         ui.label(theme::small(ui, label));
-                        ui.label(theme::strong(v).size(20.0));
+                        ui.label(theme::figure(v, 21.0));
                     });
                 }
             });
@@ -1155,10 +1152,10 @@ impl App {
         let mut answer = None;
         let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
         egui::Modal::new(egui::Id::unique("quill-confirm"))
-            .frame(Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::same(22)))
+            .frame(Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.control_line)).corner_radius(3).inner_margin(Margin::same(26)))
             .show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.label(theme::title(title).size(16.0));
+                ui.label(theme::title(title).size(22.0));
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(body).size(13.0).color(p.muted)).wrap());
                 ui.add_space(18.0);
@@ -1200,7 +1197,7 @@ impl App {
         let alpha = ((4.5 - age) / 0.4).clamp(0.0, 1.0);
         egui::Area::new(egui::Id::unique("quill-toast")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -18.0)).interactable(false).show(ctx, |ui| {
             ui.set_opacity(alpha);
-            Frame::new().fill(p.surface).stroke(Stroke::new(1.0, if *err { p.danger } else { p.line })).corner_radius(10)
+            Frame::new().fill(p.bg).stroke(Stroke::new(1.0, if *err { p.danger } else { p.control_line })).corner_radius(3)
                 .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(30) })
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
@@ -1252,11 +1249,11 @@ fn bars(ui: &mut Ui, v: &[f32], labels: &[&str], p: theme::Pal) {
         let left = rect.left() + i as f32 * w + 5.0;
         let bh = ((x / max) * h).max(if *x > 0.0 { 2.0 } else { 0.0 });
         let r = egui::Rect::from_min_max(egui::pos2(left, base - bh), egui::pos2(left + w - 10.0, base));
-        painter.rect_filled(r, egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, p.accent);
+        painter.rect_filled(r, 0.0, p.accent);
         let cx = left + (w - 10.0) / 2.0;
-        painter.text(egui::pos2(cx, r.top() - 3.0), egui::Align2::CENTER_BOTTOM, format!("{x}"), egui::FontId::proportional(11.0), p.muted);
+        painter.text(egui::pos2(cx, r.top() - 3.0), egui::Align2::CENTER_BOTTOM, format!("{x}"), theme::mono(10.5), p.muted);
         if let Some(l) = labels.get(i) {
-            painter.text(egui::pos2(cx, base + 6.0), egui::Align2::CENTER_TOP, *l, egui::FontId::proportional(11.0), p.muted);
+            painter.text(egui::pos2(cx, base + 6.0), egui::Align2::CENTER_TOP, *l, theme::mono(10.5), p.muted);
         }
     }
     painter.text(egui::pos2(rect.left(), base + 22.0), egui::Align2::LEFT_TOP, "milliseconds", egui::FontId::proportional(11.0), p.muted);
@@ -1271,19 +1268,23 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(250));
         let p = theme::pal(ui);
 
-        egui::Panel::top("bar")
-            .exact_size(52.0)
-            .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(20, 0)))
+        let bar = egui::Panel::top("bar")
+            .exact_size(60.0)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(26, 0)))
             .show(ui, |ui| self.top_bar(ui));
-        egui::Panel::left("nav")
+        let br = bar.response.rect;
+        ui.painter().hline(br.x_range(), br.bottom() - 0.5, Stroke::new(1.0, p.line));
+        let nav = egui::Panel::left("nav")
             .exact_size(214.0)
             .resizable(false)
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 0)))
             .show(ui, |ui| self.sidebar(ui));
+        let nr = nav.response.rect;
+        ui.painter().vline(nr.right() - 0.5, nr.y_range(), Stroke::new(1.0, p.line));
         egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                Frame::new().inner_margin(Margin { left: 34, right: 34, top: 28, bottom: 24 }).show(ui, |ui| {
-                    let w = ui.available_width().min(780.0);
+                Frame::new().inner_margin(Margin { left: 44, right: 44, top: 34, bottom: 30 }).show(ui, |ui| {
+                    let w = ui.available_width().min(760.0);
                     ui.set_max_width(w);
                     match self.page {
                         Page::Overview => self.page_overview(ui),

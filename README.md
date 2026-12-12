@@ -135,8 +135,9 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    quill
    ```
 
-   Pencere İngilizcedir; görünümü elibosley'in F75 Studio ayar penceresinden alınmıştır (açık / koyu tema, masaüstüne
-   uyar ya da Settings bölümünden seçilir). `quill --page typing` gibi bir komutla doğrudan bir bölümde açılır
+   Pencere İngilizcedir. Görünümü IBM Plex Serif Medium Italic yazı tipine göre çizilmiş sade, basılı sayfa tarzı bir
+   düzendir: kâğıt ve mürekkep renkleri, kutu yerine ince çizgilerle ayrılan bölümler, tek bir vurgu rengi; sayılar ve
+   küçük başlıklar IBM Plex Mono ile yazılır. Açık / koyu tema masaüstüne uyar ya da Settings bölümünden seçilir. `quill --page typing` gibi bir komutla doğrudan bir bölümde açılır
    (`overview`, `lighting`, `effects`, `typing`, `performance`, `settings`). Custom effects bölümündeki önizleme
    firmware'in `fx_custom.c` kodunun aynısıyla hesaplanır. Eski Tk penceresi: `python3 gui/quill_gui.py`
    (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`).
@@ -149,7 +150,9 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz) yeniden ayarlar; flash
    kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
 
-   Yazı tipi Inter'dir (SIL Open Font License, `quill/assets/Inter-OFL.txt`).
+   Yazı tipleri (IBM Plex Serif Medium Italic, IBM Plex Mono Regular) pencereyle birlikte gelir, ayrıca kurmak gerekmez
+   (SIL Open Font License, `quill/assets/IBMPlex-OFL.txt`; dosyalar IBM'in resmi `@ibm/plex-serif` ve `@ibm/plex-mono`
+   paketlerinden alınmıştır).
 
 6. İsteğe bağlı:
    - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`

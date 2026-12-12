@@ -34,7 +34,7 @@ pub const CONN: [(&str, &str); 4] = [("switch", "Follow switch"), ("cable", "Cab
 
 pub const LAT_BUCKETS: [&str; 8] = ["<1", "1–2", "2–3", "3–5", "5–8", "8–12", "12–20", "20+"];
 
-/// quick colours for the backlight, like Studio's swatch row
+/// quick colours for the backlight
 pub const SWATCHES: [u32; 12] = [
     0xffffff, 0xff2d2d, 0xff7a00, 0xffc400, 0x8cff00, 0x00e05a, 0x00e0c0, 0x00a8ff, 0x2a5cff, 0x7a3cff, 0xd62dff, 0xff3c9a,
 ];
