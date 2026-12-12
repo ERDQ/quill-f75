@@ -1,0 +1,156 @@
+--- a/ui.c
++++ b/ui.c
+@@ -26,7 +26,7 @@
+ #define STRIP 8
+ #define SBUF  ((uint16_t *)0x20005000)                  /* 128 x 16 RGB565 strip (4 KB, free RAM) */
+ #define UI    ((ui_t *)0x20006000)
+-#define UI_MAGIC 0x5549494Bu                            /* bump when ui_t changes */
++#define UI_MAGIC 0x5549494Cu                            /* bump when ui_t changes */
+ 
+ typedef struct {
+     uint32_t magic;
+@@ -87,7 +87,10 @@
+     uint32_t pr_sum[3], pr_n;           /* v53 diag: t_ev -> fx_key end, -> 0x390c return, -> sent */
+     uint8_t usr[4];                     /* v53 diag: flush a70 result 0 / 1 / other, sends by stock 0x2e2 */          /* v52: hand the report to USB right after the key events (1) or in 0x2e2 (0) */
+     uint8_t lkm[16];                    /* v43: per column, some key still locked (eager debounce) */  /* v41: knob steps waiting for the stock decoder (+ / -) */   /* v23: main-loop parts: 44c, db8e, 45e4, 194, 2e2, menu+display */
++    uint32_t kt;                        /* v102: when the knob pins last changed (us) */
++    uint32_t t_sh, sh_skips;            /* v102: when the last full pass finished; ticks skipped while the main loop was busy */
+ } ui_t;
++_Static_assert(sizeof(ui_t) <= 0x400, "ui_t runs into the next struct");
+ 
+ enum { D_STATUS = 1, D_CLOCK = 2, D_CARD = 4, D_ALL = 0x80 };
+ enum { POP_NONE, POP_MODE, POP_CAPS };
+@@ -1160,7 +1163,9 @@
+    (patched at 0x21f2): knob_now replays one queued step as a clean rest -> middle -> rest sequence, calling the
+    decoder enough times for its stability count (0x2212 = 3), so the stock knob action runs once per step. */
+ #define KNOB_PORT (*(volatile uint32_t *)0x40044000)
+-#define KNOB_STAB_TICKS 4                                   /* equal samples in a row (~2 ms) */
++#define KNOB_STAB_US 2000                                   /* v102: pins unchanged this long (was 4 scan ticks: 2 ms at
++                                                               4 kHz but 0.5 ms at 8 kHz and 0.33 ms at 12 kHz, so knob
++                                                               bounce came through as extra steps) */
+ static uint8_t knob_raw(void) { uint32_t v = KNOB_PORT; return (uint8_t)(((v >> 2) & 1) | ((v >> 3) & 1) << 1); }
+ uint32_t fx_knob_pins(void)
+ {
+@@ -1171,8 +1176,9 @@
+ {
+     uint8_t v = knob_raw();
+     if (!UI->kinit) { UI->kraw = UI->kstab = v; UI->kvirt = (v == 1 || v == 2) ? 3 : v; UI->kinit = 1; return; }
+-    if (v != UI->kraw) { UI->kraw = v; UI->kcnt = KNOB_STAB_TICKS; return; }
+-    if (!UI->kcnt || --UI->kcnt) return;
++    if (v != UI->kraw) { UI->kraw = v; UI->kcnt = 1; UI->kt = now_us(); return; }
++    if (!UI->kcnt || now_us() - UI->kt < KNOB_STAB_US) return;
++    UI->kcnt = 0;
+     uint8_t o = UI->kstab; UI->kstab = v;
+     int d = (o == 3 && v == 2) || (o == 0 && v == 1) ? 1 : (o == 3 && v == 1) || (o == 0 && v == 2) ? -1 : 0;
+     if (d) { int q = UI->kq + d; if (q > 24) q = 24; if (q < -24) q = -24; UI->kq = (int8_t)q; }
+@@ -1515,6 +1521,7 @@
+                                                             byte 6 bit 0: flash accelerator stays off for the whole mode */
+         RS->hs_mr0 = (uint16_t)(st >= 3 ? st * 2 - 1 : st == 1 ? 499 : st == 2 ? 374 : 249);   /* v91: st >= 3: wait st us */
+         RS->hs_led = (uint8_t)(vr >> 1 & 1); RS->hs_odd = 0; RS->hs_d = 0;   /* byte 6 bit 1: LEDs and screen on (v96) */
++        if (UI->scan8) { UI->scan8 = 0; scan8_apply(); }  /* v102: hs_mr0 is in 2 MHz counts */
+         RS->hs = 1;
+     }
+     if (op == 0xA8 || op == 0xA9) {
+@@ -1583,18 +1590,24 @@
+ /* v98: scan speed, Settings menu and 04 D2. 0 = stock (4 kHz), 1 = 8 kHz with LEDs and screen, 2 = 12 kHz, LEDs off,
+    the screen drawn only when something changes. Never saved: every reset starts at 0, so a mode that went wrong
+    cannot come back by itself. Waits in us, measured: 121 -> 8000 passes/s (IRQ 66 %), 77 -> 12000 (78 %). */
+-static int scan_mode(void) { int h = hs_active(); return h == 2 ? 1 : h == 1 ? 2 : 0; }
++/* v102: 8 kHz is the whole LED engine at double speed (prescaler 11 on all five timers, as 04 DE B4) with the RAM/flash
++   pass: every LED row is still one whole PWM period, so colours and brightness stay as at 4 kHz, and the IRQ keeps about
++   the same share of the CPU as at 4 kHz. The v96 fast tick with LEDs (hs_led) lit each row for ~1.3 PWM periods with the
++   pins off in the middle (wrong colours) and took 66 % of the CPU; it stays available through 04 DE B8 only. */
++static int scan_mode(void) { int h = hs_active(); return h == 1 ? 2 : h == 2 || (UI->scan8 && rs_on(2)) ? 1 : 0; }
+ static void scan_mode_set(int m)
+ {
+     if (m < 0 || m > 2 || m == scan_mode()) return;
+     if (RS->magic == RS_MAGIC && RS->hs) UI->dirty = D_ALL;
+     RS->hs = 0;
++    if (UI->scan8) { UI->scan8 = 0; scan8_apply(); }
+     if (!m) { RS->mode = 0; LP_ON = 0x5AFA0039u; LPCTRL = 0x5AFA0039u; return; }
+     if (!rs_on(2)) rs_arm(1, 2);
+     if (!rs_on(2)) return;
+-    RS->hs_mr0 = m == 1 ? 121 * 2 - 1 : 77 * 2 - 1;
+-    RS->hs_led = (uint8_t)(m == 1); RS->hs_odd = 0; RS->hs_d = 0;
+-    if (m == 2) RS->hs_was = 0;                          /* the dark tick switches the LEDs off when it starts */
++    if (m == 1) { UI->scan8 = 1; scan8_apply(); return; }
++    RS->hs_mr0 = 77 * 2 - 1;
++    RS->hs_led = 0; RS->hs_odd = 0; RS->hs_d = 0;
++    RS->hs_was = 0;                                      /* the dark tick switches the LEDs off when it starts */
+     RS->hs = 1;
+ }
+ 
+@@ -1611,9 +1624,11 @@
+     UI->ramok = 1;
+ }
+ static int col_busy(void);
++#define SH_FRESH_US 200u                             /* v102: see fx_scantick */
+ static void ram_pass(void)
+ {
+     pass_stat();
++    UI->t_sh = now_us() | 1;
+     uint32_t ch = RS->variant == 4 ? flscan(UI->sh, UI->rawk, RS->settle, COLBIT)
+                 : ((uint32_t (*)(volatile uint8_t *, uint32_t *, uint32_t, const uint16_t *))(RAMSCAN_AT | 1))
+                   (UI->sh, UI->rawk, RS->settle, COLBIT);
+@@ -1646,6 +1661,13 @@
+     }
+     int k = UI->scan_k; if (k < 1 || k > 15) k = 1;
+     int c = UI->sh_col; if (c > 14) c = 0;
++    /* v102: above 4 kHz the IRQ took 2/3 to 3/4 of the CPU and the main loop, which takes the passes, sends the report
++       and draws the effects, fell behind (latency x2 at 8 kHz, over 1 ms at 12 kHz). While it still has not taken the
++       last pass and the newest pass is fresh, this tick reads nothing and gives the time back. */
++    if ((UI->scan8 || hs_active()) && SCAN_FLAG && c == 0 && UI->t_sh && now_us() - UI->t_sh < SH_FRESH_US) {
++        UI->sh_skips++;
++        return;
++    }
+     if (UI->fast) fast_setup();
+     if (UI->fast && rs_on(2) && k == 15 && c == 0) {    /* v78: whole pass from RAM, only after 04 DE A9 */
+         ram_pass();
+@@ -1658,6 +1680,7 @@
+         if (++c >= 15) {
+             c = 0;
+             UI->sh_full = 1;
++            UI->t_sh = now_us() | 1;
+             if (!UI->t_ready) UI->t_ready = now_us();
+             if (!SCAN_FLAG) publish();
+             break;
+@@ -2014,12 +2037,14 @@
+ /* v54: the LED row timer (CT16B 0x40006000, MR0 = 255, IRQ = one LED row + one full key scan) and the three PWM
+    timers all count 1 MHz (prescaler 23). Prescaler 11 runs the whole LED engine twice as fast: same duty cycles
+    (same brightness), rows refreshed twice as often, key scan every 128 us instead of 256 us. */
+-static const uint32_t LEDTMR[4] = { 0x40006000, 0x40002000, 0x40004000, 0x4000a000 };
++/* v102: five timers. Stock init (0x8c6e) sets prescaler 23 on all five; 0x40000000 was missing here, so at double speed
++   its PWM channels ran at half the speed of the rows: wrong colours and brightness */
++static const uint32_t LEDTMR[5] = { 0x40006000, 0x40000000, 0x40002000, 0x40004000, 0x4000a000 };
+ static void scan8_apply(void)
+ {
+     if (UI->magic != UI_MAGIC) return;
+     uint32_t p = UI->scan8 ? 11 : 23;
+-    for (int i = 0; i < 4; i++) {
++    for (int i = 0; i < 5; i++) {
+         volatile uint32_t *pre = (volatile uint32_t *)(LEDTMR[i] + 8);
+         uint32_t v = *pre;
+         if ((v == 11 || v == 23) && v != p) *pre = p;     /* only our two known values (a sleeping timer is left alone) */
+@@ -2067,8 +2092,7 @@
+ {
+     ((void (*)(void))(0x60c6 | 1))();                    /* v94: stock: every LED row select off (v93 kept the last row lit) */
+     ((void (*)(void))(0x8c34 | 1))();                    /* stock: all PWM duties 0 */
+-    for (int i = 1; i < 4; i++) { volatile uint32_t *t = (volatile uint32_t *)LEDTMR[i]; t[0] = 0; t[1] = 0; }
+-    { volatile uint32_t *t = (volatile uint32_t *)0x40000000; t[0] = 0; t[1] = 0; }   /* the fifth PWM timer */
++    for (int i = 1; i < 5; i++) { volatile uint32_t *t = (volatile uint32_t *)LEDTMR[i]; t[0] = 0; t[1] = 0; }   /* the four PWM timers */
+ }
+ static void hs_tick(void)
+ {
+@@ -2126,8 +2150,9 @@
+ static void cpu_report(volatile uint8_t *o, int reset)
+ {
+     ui_init();
+-    uint32_t v[6] = { now_us() - UI->cp_t0, UI->cp_isr_n, UI->cp_isr_sum, UI->cp_isr_max, UI->cp_scan_n, UI->cp_scan_sum };
++    uint32_t v[7] = { now_us() - UI->cp_t0, UI->cp_isr_n, UI->cp_isr_sum, UI->cp_isr_max, UI->cp_scan_n, UI->cp_scan_sum,
++                      UI->sh_skips };                    /* v102: ticks skipped while the main loop was busy */
+     o[0] = 'C'; o[1] = 'P';
+-    for (int i = 0; i < 6; i++) for (int b = 0; b < 4; b++) o[4 + i * 4 + b] = (uint8_t)(v[i] >> (8 * b));
+-    if (reset) { UI->cp_isr_sum = UI->cp_isr_n = UI->cp_isr_max = UI->cp_scan_sum = UI->cp_scan_n = 0; UI->cp_t0 = now_us(); }
++    for (int i = 0; i < 7; i++) for (int b = 0; b < 4; b++) o[4 + i * 4 + b] = (uint8_t)(v[i] >> (8 * b));
++    if (reset) { UI->cp_isr_sum = UI->cp_isr_n = UI->cp_isr_max = UI->cp_scan_sum = UI->cp_scan_n = UI->sh_skips = 0; UI->cp_t0 = now_us(); }
+ }
