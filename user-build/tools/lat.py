@@ -13,7 +13,10 @@ from importlib.util import module_from_spec, spec_from_loader
 ld = SourceFileLoader("aula_rgb", os.path.expanduser("~/.local/bin/aula-rgb"))
 A = module_from_spec(spec_from_loader("aula_rgb", ld)); ld.exec_module(A)
 BITS = {'ack': 1, 'prio': 2, 'save': 4, 'prio2': 8 | 2}
-w = A.Wired(A.wired_node())
+node = A.wired_node()
+if not node:
+    raise SystemExit('no wired F75 found (aula-rgb wired_node() = None): run  python3 tools/f75diag.py  and send its output')
+w = A.Wired(node)
 
 
 def tx(ctl):
