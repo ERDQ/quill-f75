@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""16K trial on the firmware you already have (v102 or later, no flashing): the 12 kHz mode's fast tick
+(04 DE B8, LEDs off, RAM scan with settle 2 like the menu's 12 kHz) at shorter waits, 3 s each, then
+back to the stock 4 kHz scan. For every wait it prints what the keyboard measured itself (04 DF):
+  tick/s   LED-row IRQs per second (the timer rate)
+  pass/s   ticks that really read the matrix (the rest were skipped: main loop still busy with the last pass)
+  IRQ %    CPU share of that IRQ, avg / max IRQ time in us
+Nothing is saved: a replug also brings back 4 kHz. If the keyboard stops answering at some wait, replug it.
+usage: python3 tools/hz16.py [wait_us ...]     (default: 77 70 66 62 = ~12, 14, 15, 16 kHz)"""
+import os, struct, sys, time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+ld = SourceFileLoader("aula_rgb", os.path.expanduser("~/.local/bin/aula-rgb"))
+A = module_from_spec(spec_from_loader("aula_rgb", ld)); ld.exec_module(A)
+w = A.Wired(A.wired_node())
+
+
+def tx(cmd, b4=0, b5=0, b6=0, tag=None, tries=3):
+    pk = [4, cmd, 0, 0, b4, b5, b6] + [0] * 57
+    for _ in range(tries):
+        w.set(pk)
+        end = time.monotonic() + 0.6
+        while time.monotonic() < end:
+            r = bytes(w.get())
+            if r[1] == cmd and (tag is None or r[8:10] == tag): return r[8:]
+            time.sleep(0.005)
+    raise SystemExit('no reply to 04 %02X (keyboard busy or older firmware): replug it, it boots at 4 kHz' % cmd)
+
+
+def cpu(reset):
+    o = tx(0xDF, 0xA5 if reset else 0, tag=b'CP')
+    return struct.unpack_from('<7I', o, 4)        # elapsed us, isr n, isr sum, isr max, scan n, scan sum, skips
+
+
+waits = [int(a) for a in sys.argv[1:]] or [77, 70, 66, 62]
+tx(0xDE, 0xA9, 2, tag=b'RS')                       # RAM scan live, settle 2 (as the menu's 12 kHz)
+print(' wait   tick/s   pass/s  skipped   IRQ %%  avg us  max us')
+try:
+    for wt in waits:
+        tx(0xDE, 0xB8, wt, 0, tag=b'RS')           # fast tick: wait wt us, LEDs off
+        time.sleep(0.3); cpu(True); time.sleep(3.0)
+        el, n, s, mx, sn, ss, sk = cpu(False)
+        if not el: continue
+        print('%4d  %7.0f  %7.0f  %7.0f  %5.1f  %6.1f  %6d' % (wt, n * 1e6 / el, (n - sk) * 1e6 / el, sk * 1e6 / el,
+              100.0 * s / el, s / n if n else 0, mx))
+finally:
+    try:
+        tx(0xDE, 0xA0, tag=b'RS')                  # fast tick and RAM scan off: stock 4 kHz
+        print('back to 4 kHz')
+    except SystemExit as e:
+        print(e)
