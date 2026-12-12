@@ -225,4 +225,29 @@ check(r32(LN) == 0, 'lean switched off: not armed')
 # so just check the stub never calls RAM when not armed
 counts.clear(); w32(T3 + 0xA8, 1); state['cyc'] += 48 * 250; call(syms['fx_ledirq'])
 check(counts['ram'] < 400, 'not armed: no lean RAM code run')
+
+# v105b: longest run of RAM instructions with no flash access (fetch or data read) inside the lean tick; the old
+# RAM pass (ramscan_src) is the reference: it never went more than ~20 instructions without one
+from unicorn import UC_HOOK_MEM_READ as HR
+gap = {'cur': 0, 'max': 0, 'where': 0, 'on': False}
+def gk(uc, addr, size, d):
+    if not gap['on']: return
+    if addr >= 0x20000000:
+        gap['cur'] += 1
+        gap.setdefault('trace', []).append(addr)
+        if gap['cur'] > gap['max']: gap['max'], gap['where'] = gap['cur'], addr; gap['best'] = list(gap['trace'])
+    else: gap['cur'] = 0; gap['trace'] = []
+def gr(uc, acc, addr, size, v, d):
+    if gap['on'] and addr < 0x40000: gap['cur'] = 0; gap['trace'] = []
+h2 = mu.hook_add(HC, gk); h3 = mu.hook_add(HR, gr, begin=0, end=0x3ffff)
+gap['on'] = True
+run(False, 9, 600)
+print('old RAM pass, longest RAM run without flash: %d' % gap['max'])
+gap.update(cur=0, max=0, where=0)
+s2, p2 = run(True, 9, 1500)
+gap['on'] = False
+lt(0x80)
+print('longest RAM run without flash: %d instructions (at %#x)' % (gap['max'], gap['where']))
+print('run:', ' '.join('%x' % a for a in gap.get('best', [])))
+check(gap['max'] <= 50, 'lean tick reads flash at least every 50 instructions, as the old RAM pass (%d)' % gap['max'])
 print('fails:', fails)

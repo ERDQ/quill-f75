@@ -10,7 +10,9 @@ usage: python3 tools/hz16.py [--flash] [--settle N] [wait_us ...]     (default: 
   --flash     scan from flash with the flash accelerator on (04 DE A9 byte 6 = 4, v95) instead of from RAM with it
               off: everything in the IRQ and the main loop runs faster. Default settle 4 here (else 2).
   --settle N  column settle loop count
-  --lean      v105: run the fast tick from RAM (04 DE D5 bit 4, switch 7) for this test; switched back after
+  --lean      v105b: run the fast tick from RAM (04 DE D5 bit 4, switch 7) for this test; switched back after.
+              Starts slow (250 us = ~4 kHz) and steps down: 250 160 121 100 90 83 77 70 66 62 58.
+If the keyboard drops off at some wait: replug it, then run  python3 tools/fltread.py  first and send both outputs.
 It stops before a shorter wait once the IRQ took more than 90 % of the CPU (at 62 us that starved USB and the
 keyboard dropped off; a replug brings it back at 4 kHz)."""
 import os, struct, sys, time
@@ -49,18 +51,20 @@ if lean: args.remove('--lean')
 settle = 4 if flash else 2
 if '--settle' in args:
     i = args.index('--settle'); settle = int(args[i + 1]); del args[i:i + 2]
-waits = [int(a) for a in args] or [77, 70, 66, 62, 58]
+waits = [int(a) for a in args] or ([250, 160, 121, 100, 90, 83, 77, 70, 66, 62, 58] if lean else [77, 70, 66, 62, 58])
+if any(not 20 <= x <= 255 for x in waits): raise SystemExit('waits must be 20..255 us')
 lean_was = None
 if lean:
     o = tx(0xDE, 0xD5, 0, tag=b'LT')
-    if o[6] < 2: raise SystemExit('--lean needs v105 firmware')
+    if o[6] < 3: raise SystemExit('--lean needs v105b firmware (this one reports lat version %d)' % o[6])
     lean_was = o[2]
     o = tx(0xDE, 0xD5, 0x80 | lean_was | 0x10, tag=b'LT'); o = tx(0xDE, 0xD5, 0, tag=b'LT')
     if not o[52]: raise SystemExit('lean did not arm (copy result %d): run tools/lat.py lean for details' % o[53])
     print('lean on (RAM fast tick)')
 tx(0xDE, 0xA9, settle, 4 if flash else 0, tag=b'RS')   # scan live: RAM (as the menu's 12 kHz) or flash + accelerator
 print('scan from %s, settle %d' % ('flash, accelerator on' if flash else 'RAM, accelerator off', settle))
-print(' wait   tick/s   pass/s  skipped   IRQ %  avg us  max us')
+print(' wait   tick/s   pass/s  skipped   IRQ %  avg us  max us' + ('  lean' if lean else ''))
+wt = None
 try:
     for wt in waits:
         tx(0xDE, 0xB8, wt, 0, tag=b'RS')           # fast tick: wait wt us, LEDs off
@@ -68,16 +72,24 @@ try:
         el, n, s, mx, sn, ss, sk = cpu(False)
         if not el: continue
         load = 100.0 * s / el
-        print('%4d  %7.0f  %7.0f  %7.0f  %5.1f  %6.1f  %6d' % (wt, n * 1e6 / el, (n - sk) * 1e6 / el, sk * 1e6 / el,
-              load, s / n if n else 0, mx))
+        ls = ''
+        if lean:
+            o = tx(0xDE, 0xD5, 0, tag=b'LT')
+            ls = '  %s' % ('yes' if o[54] and o[52] else 'NO (old path)')
+        print('%4d  %7.0f  %7.0f  %7.0f  %5.1f  %6.1f  %6d%s' % (wt, n * 1e6 / el, (n - sk) * 1e6 / el, sk * 1e6 / el,
+              load, s / n if n else 0, mx, ls))
         if load > 90:
             print('IRQ over 90 %: stopping here, shorter waits would starve USB')
             break
+except OSError as e:
+    print('keyboard dropped off at wait %s us (%s)' % (wt, e))
+    print('replug it, then run  python3 tools/fltread.py  first and send both outputs')
+    sys.exit(1)
 finally:
     try:
         tx(0xDE, 0xA0, tag=b'RS')                  # fast tick and RAM scan off: stock 4 kHz
         print('back to 4 kHz')
         if lean_was is not None:
             tx(0xDE, 0xD5, 0x80 | lean_was, tag=b'LT'); print('lean switch back as it was')
-    except SystemExit as e:
+    except (SystemExit, OSError) as e:
         print(e)

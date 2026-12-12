@@ -40,14 +40,14 @@ static void lean_arm(int on);                /* v105 lean */
 # 3. 04 DE D5: bit 4 too, and the lean state in the reply
 ("""        LT->on = (uint8_t)(v & 0x0f); LT->ver = 1;
 """,
-"""        LT->on = (uint8_t)(v & 0x1f); LT->ver = 2;
+"""        LT->on = (uint8_t)(v & 0x1f); LT->ver = 3;
         lean_arm((v & LT_LEAN) != 0);                    /* v105 lean: copy the code to RAM (or stop using it) */
 """),
 ("""    for (int i = 0; i < 11; i++) for (int b = 0; b < 4; b++) o[8 + i * 4 + b] = (uint8_t)(r[i] >> (8 * b));
 }
 static void rs_cmd(volatile uint8_t *pk)""",
 """    for (int i = 0; i < 11; i++) for (int b = 0; b < 4; b++) o[8 + i * 4 + b] = (uint8_t)(r[i] >> (8 * b));
-    o[6] = 2;                                            /* v105 lean: armed, copy result, lean ticks ran, ticks handed back */
+    o[6] = 3;                                            /* v105 lean: armed, copy result, lean ticks ran, ticks handed back */
     o[52] = LN->go == LN_GO; o[53] = (uint8_t)LN->copied; o[54] = LN->n != 0; o[55] = LN->fb != 0;
 }
 static void rs_cmd(volatile uint8_t *pk)"""),
@@ -71,47 +71,68 @@ static inline __attribute__((always_inline)) uint32_t ln_now(void)
     return m * 500u + (((23999u - c) * 43691u) >> 21);
 }
 __attribute__((noinline, used, section(".text.zlean")))
+/* v105b: the old RAM pass (ramscan_src) writes LPCTRL on entry and again just before it returns to flash, and reads
+   flash in every column; the first lean build ran ~1-2 us stretches in RAM with neither and the keyboard reset at
+   the first fast tick. Here too: LPCTRL on entry and before every return, and a flash read every few dozen
+   instructions. FLT->stage 0xC0x marks how far a tick got (04 DE AB reads it after a reset). */
+#define LN_FT() ((void)*(volatile const uint16_t *)COLBIT)
+#define LN_RET(x) do { LN_FT(); *(volatile uint32_t *)0x40062000 = LP_ON; LN_FT(); return (x); } while (0)
 uint32_t lean_src(uint32_t fin)
 {
     volatile uint32_t *t = (volatile uint32_t *)0x40006000;
     if (fin) {
         uint32_t d = LN->d + (ln_now() - LN->t1);
         UI->cp_isr_sum += d - LN->d; if (d > UI->cp_isr_max) UI->cp_isr_max = d;
+        LN_FT();
         return 0;
     }
-    if (RS->magic != RS_MAGIC || !RS->hs || RS->hs_led || !RS->hs_was || RS->mode != 2 || RS->variant != 0 ||
-        !UI->fast || UI->verify || UI->scan_k != 15 || UI->sh_col != 0 || LP_ON != 0x5AFA0031u) { LN->fb++; return 0x80; }
-    if (!(t[0xA8 / 4] & 1)) { t[0xAC / 4] = 1; return 0; }
+    LN_FT();
+    if (RS->magic != RS_MAGIC || !RS->hs || RS->hs_led || !RS->hs_was || RS->mode != 2 || RS->variant != 0) {
+        LN->fb++; LN_FT(); return 0x80; }
+    LN_FT();
+    if (!UI->fast || UI->verify || UI->scan_k != 15 || UI->sh_col != 0 || LP_ON != 0x5AFA0031u) {
+        LN->fb++; LN_FT(); return 0x80; }
+    *(volatile uint32_t *)0x40062000 = 0x5AFA0031u;       /* as ramscan_src */
+    FLT->stage = 0xC01;
+    LN_FT();
+    if (!(t[0xA8 / 4] & 1)) { t[0xAC / 4] = 1; LN_RET(0); }
     uint32_t t0 = ln_now(), r = 0;
+    LN_FT();
     t[0] = 0; t[1] = 0;                                  /* as hs_tick: restart from 0 with the wait */
     t[0x20 / 4] = 0x5A000000u | RS->hs_mr0;
     t[0] |= 1;
     t[0xAC / 4] = 1;
+    LN_FT();
     if (SCAN_FLAG) r = 2;
     if (UI->sh_full) {                                    /* a pass waited: hand it on first (as fx_scantick) */
         if (SCAN_FLAG) UI->sh_waits++;
         else {
-            for (int i = 0; i < 15; i++) SCAN_BUF[i] = UI->sh[i];
+            for (int i = 0; i < 15; i++) { SCAN_BUF[i] = UI->sh[i]; LN_FT(); }
             UI->sh_full = 0; SCAN_FLAG = 1;
             UI->t_pub = UI->t_ready ? UI->t_ready : t0; UI->t_ready = 0;
         }
     }
+    LN_FT();
     if (SCAN_FLAG && UI->t_sh && t0 - UI->t_sh < SH_FRESH_US) { UI->sh_skips++; goto out; }
+    LN_FT();
     GPA[1] |= 0xf0; GPC[1] |= 0x43ff;                     /* fast_setup */
     if (UI->t_scan) {                                     /* pass_stat */
         uint32_t g = t0 - UI->t_scan;
         if (g > UI->scan_max) UI->scan_max = g;
         if (g < 100000) {
             UI->scan_sum += g;
+            LN_FT();
             if (++UI->scan_n >= 512) { UI->scan_avg = (uint16_t)(UI->scan_sum >> 9); UI->scan_sum = 0; UI->scan_n = 0; }
         }
     }
     UI->t_scan = t0;
     UI->t_sh = t0 | 1;
+    LN_FT();
     /* stock 0x8d42: PWM off the LED pins for the scan */
     *(volatile uint32_t *)0x400020a4 = 0;
     *(volatile uint32_t *)0x40000098 = 0x5A000000u; *(volatile uint32_t *)0x40004098 = 0x5A000000u;
     *(volatile uint32_t *)0x40006098 = 0x5A000000u; *(volatile uint32_t *)0x4000a098 = 0x5A000000u;
+    LN_FT();
     if (LN->tset != RS->settle + 1u) {                    /* column table: port, bit, settle loop count */
         for (int c = 0; c < 15; c++) {
             LN->tab[c * 3] = ((0x00c3u >> c) & 1) ? 0x40044000u : 0x40048000u;
@@ -119,6 +140,7 @@ uint32_t lean_src(uint32_t fin)
         }
         LN->tset = RS->settle + 1u;
     }
+    LN_FT();
     *(volatile uint32_t *)0x40044028 = 0xf0; *(volatile uint32_t *)0x40048028 = 0x43ff;   /* all columns low */
     /* scan_body by hand: the same reads in the same order (column high, settle loop reading flash, rows B D A,
        column low, one more flash read), ~40 instead of ~65 instructions a column; only the raw port bits here,
@@ -150,6 +172,7 @@ uint32_t lean_src(uint32_t fin)
         "str r6, [r1]\\n\\tmov r7, lr\\n\\torrs r2, r7\\n"
         "3:\\n\\tadds r1, r1, #4\\n\\tmov r7, lr\\n\\tlsls r7, r7, #1\\n\\tmov lr, r7\\n\\t"
         "cmp r0, r11\\n\\tbne 1b\\n\\t"
+        "mov r4, r12\\n\\tldrh r4, [r4]\\n\\t"                   /* v105b: flash once more before the pops */
         "pop {r4}\\n\\tmov r12, r4\\n\\t"
         "pop {r4-r7}\\n\\tmov r8, r4\\n\\tmov r9, r5\\n\\tmov r10, r6\\n\\tmov r11, r7\\n\\t"
         "pop {r4-r7}\\n\\tpop {r3}\\n\\tmov lr, r3\\n\\t"
@@ -158,37 +181,44 @@ uint32_t lean_src(uint32_t fin)
         "9:\\n\\t"
         : "+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3) :: "cc", "memory");
     uint32_t ch = a2;
+    FLT->stage = 0xC02;
     /* stock 0x8c00: PWM back on the pins (duties are 0: LEDs stay dark) */
     *(volatile uint32_t *)0x40000098 = 0x5A00000Fu; *(volatile uint32_t *)0x40002098 = 0x5A000000u;
     *(volatile uint32_t *)0x40004098 = 0x5A00000Fu; *(volatile uint32_t *)0x4000a098 = 0x5A000000u;
     *(volatile uint32_t *)0x400020a4 = 0x7f0;
+    LN_FT();
     *(volatile uint32_t *)0x40000098 |= 0x5AF00000u; *(volatile uint32_t *)0x40004098 |= 0x5AF00000u;
     *(volatile uint32_t *)0x4000a098 |= 0x5A000000u;
+    LN_FT();
     if (ch) {
-        for (int c = 0; c < 15; c++) if ((ch >> c) & 1) {
+        for (int c = 0; c < 15; c++) if (LN_FT(), (ch >> c) & 1) {
             uint32_t k = UI->rawk[c];
             UI->sh[c] = (uint8_t)(((k >> 14) & 1) | ((k >> 15) & 1) << 1 | ((k >> 19) & 1) << 2 |
                                   ((k >> 23) & 1) << 3 | ((k >> 21) & 1) << 4 | ((k >> 20) & 1) << 5);
+            LN_FT();
             if (UI->sh[c] != UI->rawprev[c]) { UI->rawprev[c] = UI->sh[c]; if (!UI->t_col[c]) UI->t_col[c] = t0 | 1; }
         }
     } else {                                              /* col_busy: nothing changed and nothing counting: no pass */
         uint32_t b = MU->magic == MU_MAGIC ? (uint32_t)(MU->kdown | MU->krel) : 0;
-        for (int c = 0; c < 15; c++) b |= C_CNT[c] | UI->lkm[c];
+        for (int c = 0; c < 15; c++) { b |= C_CNT[c] | UI->lkm[c]; LN_FT(); }
         if (!b) goto out;
     }
+    LN_FT();
     UI->sh_full = 1;
     if (!UI->t_ready) UI->t_ready = t0;
     if (!SCAN_FLAG) {
-        for (int i = 0; i < 15; i++) SCAN_BUF[i] = UI->sh[i];
+        for (int i = 0; i < 15; i++) { SCAN_BUF[i] = UI->sh[i]; LN_FT(); }
         UI->sh_full = 0; SCAN_FLAG = 1;
         UI->t_pub = UI->t_ready; UI->t_ready = 0;
     }
 out:
+    FLT->stage = 0xC03;
+    LN_FT();
     if ((++LN->n & 3) == 0) { r |= 1; LN->slow++; }
     uint32_t t1 = ln_now(), d = t1 - t0;
     LN->t1 = t1; LN->d = d;
     UI->cp_isr_sum += d; UI->cp_isr_n++; if (d > UI->cp_isr_max) UI->cp_isr_max = d;
-    return r;
+    LN_RET(r);
 }
 __attribute__((section(".text.zlean_end"))) void lean_end(void) {}
 /* copy the lean tick to RAM; LN->copied: 1 ok, 2 too big / misaligned, 3 has a BL, 4 copy differs, 5 SysTick not 2 kHz */
@@ -215,10 +245,13 @@ void fx_ledirq(void)
     if (LN->go == LN_GO) {                                /* v105 lean */
         uint32_t r = ((uint32_t (*)(uint32_t))(LEAN_AT | 1))(0);
         if (!(r & 0x80)) {
+            FLT->stage = 0xC04;                           /* back in flash */
             if (r & 1) {
                 knob_tick();
                 if (r & 2) peak_sample();
+                FLT->stage = 0xC05;
                 ((uint32_t (*)(uint32_t))(LEAN_AT | 1))(1);
+                FLT->stage = 0xC06;
             }
             return;
         }
