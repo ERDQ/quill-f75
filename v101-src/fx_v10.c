@@ -1,0 +1,733 @@
+/* Custom RGB effects for the stock AULA F75 Max firmware v1.10 (patched in, not QMK).
+ * Written from scratch; effect ideas only (no third-party code).
+ *
+ * Integration (see make_image.py):
+ *  - draw: each stock draw-dispatcher case used by a replaced mode calls a generated
+ *    hook_XXXX(), which runs fx_draw() when the current user mode (settings+2) is ours,
+ *    otherwise the original stock effect.
+ *  - keys: the stock key-event call (0x38ea -> 0x362a) goes through fx_key() first.
+ * Output: stock effect arrays R/G/B/M (126 LEDs, index = row*21 + col, Esc = 0);
+ * the stock compositor then applies brightness, Caps/BT indicators and PWM.
+ */
+#include <stdint.h>
+#include "sintab.h"
+
+#define S   ((volatile uint8_t *)0x20000150)       /* lighting settings */
+#define S16(o) (*(volatile uint16_t *)(0x20000150 + (o)))
+#define R   ((volatile uint8_t *)0x20001b3c)
+#define G   ((volatile uint8_t *)0x20001bba)
+#define B   ((volatile uint8_t *)0x20001c38)
+#define M   ((volatile uint8_t *)0x20001cb6)
+#define EV  ((volatile uint8_t *)0x20000040)       /* stock key event: +5 key, +9 pressed */
+#define T1  ((const uint8_t *)0x1406d)            /* stock key -> (col,row) */
+#define T2  ((const uint8_t *)0x1415d)            /* stock (col,row) -> LED, 20 = none */
+#define PAL ((const uint8_t *)0x13f1a)            /* stock colour palette: 8 RGB triples */
+/* settings+0 = colour index (Fn colour key): 0..7 = PAL colour, 8 = colourful; settings+0xa = max index */
+
+#define NLED 126
+#define W 21
+#define ROWS 6
+#define COLS 15
+#define FRAME_TICKS 20                             /* animation tick period we request */
+
+enum { AURORA, FIRE, OCEAN, SUNSET, MATRIX, RAIN, CONSTELLATION, TWINKLE, TRAILS, COMET,
+       RIPPLE_RAINBOW, SCANNER, CHECKER, KEY_RIPPLE, HEATMAP, PLASMA, LAVA,
+       STORM, BLACKHOLE, LIGHTNING, METEOR, PACIFICA, POLAR, CANDLE, KEYBOLT, NFX };
+
+/* All stock modes removed except 0 (LED off). User modes 1..NACTIVE map to effects via ACTIVE[].
+   Effect library above stays in the source for reuse; only effects listed in ACTIVE are reachable. */
+#define FIRST_MODE 1
+#define STOCK 0xfe                          /* ACTIVE[m-1] == STOCK: user mode m runs stock mode m */
+static const uint8_t ACTIVE[] = {
+    STORM,          /* 1 rain + lightning */
+    BLACKHOLE,      /* 2 */
+    LIGHTNING,      /* 3 */
+    STOCK,          /* 4 Glittering (stock mode 4) */
+    METEOR,         /* 5 */
+    PACIFICA,       /* 6 */
+    POLAR,          /* 7 polar lights */
+    CANDLE,         /* 8 */
+    KEYBOLT,        /* 9 rain + a bolt somewhere random on every key press */
+};
+#define NACTIVE ((int)sizeof ACTIVE)
+const uint8_t fx_count = NACTIVE;           /* read by make_image.py to set the Fn wrap limit */
+#define STOCK_HOOK_ID 7                     /* internal effect id whose case we wrap */
+
+#define NRIP 8
+#define NBOLT 8
+typedef struct {
+    uint32_t magic;
+    uint32_t t;            /* phase accumulator, 1/256 units */
+    uint32_t frame;
+    uint32_t rng;
+    uint8_t  mode;
+    uint8_t  a[NLED];      /* per-LED scratch: fire heat / trail intensity / sparkle level */
+    uint8_t  h[NLED];      /* per-LED scratch: hue */
+    uint8_t  heat[NLED];   /* typing heatmap, survives mode changes */
+    uint16_t colpos[COLS]; /* matrix / rain head position, 1/16 rows */
+    uint8_t  colspd[COLS];
+    struct { uint8_t led, live; uint16_t age; uint8_t hue; } rip[NRIP];
+    uint8_t  rip_next;
+    int16_t  bx[4], by[4], bvx[4], bvy[4];   /* lava blobs, 1/16 key units */
+    uint8_t  lflash, lpulses, lgap, lcol;    /* lightning engine */
+    uint16_t lwait;
+    int16_t  mx[4], my[4];                   /* meteors, 1/16 keys */
+    uint8_t  mvx[4], mvy[4], mh[4];
+    int16_t  clevel, ctarget;                /* candle */
+    uint8_t  initmode;
+    struct { uint8_t col[ROWS], top, len, pulses, gap, age; } bolt[NBOLT];   /* local bolts (modes 3, 9) */
+    uint8_t  presses;                        /* key presses not yet turned into bolts */                       /* last mode seen by fx_init (colour key re-inits same mode) */
+    uint8_t  real[NLED];   /* 1 = LED index exists (from stock key->LED table) */
+} state_t;
+#define ST ((state_t *)0x20007000)
+#define MAGIC 0xF75FC0DEu
+
+/* ---------- helpers ---------- */
+static uint32_t rnd(void)
+{
+    uint32_t x = ST->rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return ST->rng = x;
+}
+static uint8_t blend8(uint8_t a, uint8_t b, uint8_t w) { return (uint8_t)((a * (256u - w) + b * w) >> 8); }
+static uint8_t scale8(uint8_t v, uint8_t s) { return (uint8_t)((v * (s + 1u)) >> 8); }
+static uint8_t sin8(uint32_t p) { return SIN8[p & 255]; }
+static uint8_t qadd8(uint32_t a, uint32_t b) { a += b; return a > 255 ? 255 : (uint8_t)a; }
+static uint8_t dist8(int x, int y)            /* cheap euclid approx, args in any unit */
+{
+    if (x < 0) x = -x;
+    if (y < 0) y = -y;
+    int mx = x > y ? x : y, mn = x > y ? y : x;
+    int d = mx + (mn >> 1) - (mn >> 3);
+    return d > 255 ? 255 : (uint8_t)d;
+}
+static void put(int i, uint8_t r, uint8_t g, uint8_t b) { R[i] = r; G[i] = g; B[i] = b; M[i] = 255; }
+static void put_blend(int i, const uint8_t *c0, const uint8_t *c1, uint8_t w, uint8_t lvl)
+{
+    put(i, scale8(blend8(c0[0], c1[0], w), lvl), scale8(blend8(c0[1], c1[1], w), lvl),
+        scale8(blend8(c0[2], c1[2], w), lvl));
+}
+static void hue(uint8_t hh, uint8_t lvl, int i)  /* full-saturation hue wheel 0..255 */
+{
+    uint32_t x = hh * 6u; uint8_t s = x >> 8, f = (uint8_t)x, q = 255 - f, r, g, b;
+    switch (s) {
+    case 0: r = 255; g = f; b = 0; break;
+    case 1: r = q; g = 255; b = 0; break;
+    case 2: r = 0; g = 255; b = f; break;
+    case 3: r = 0; g = q; b = 255; break;
+    case 4: r = f; g = 0; b = 255; break;
+    default: r = 255; g = 0; b = q; break;
+    }
+    put(i, scale8(r, lvl), scale8(g, lvl), scale8(b, lvl));
+}
+static void clear(void) { for (int i = 0; i < NLED; i++) put(i, 0, 0, 0); }
+
+/* ---------- effects ---------- */
+static void fx_aurora(uint32_t p)
+{
+    static const uint8_t g[3] = {10, 230, 110}, v[3] = {120, 30, 230}, d[3] = {0, 8, 20};
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            uint8_t band = sin8(c * 14 + (p >> 1) + sin8(r * 30 + p) / 4);
+            uint8_t curtain = sin8(r * 45 - p + c * 6);
+            uint8_t mix = blend8(curtain, band, 128);
+            uint8_t lvl = qadd8(30, scale8(mix, 225));
+            uint8_t w = sin8(c * 9 + (p >> 2));
+            uint8_t rr = blend8(g[0], v[0], w), gg = blend8(g[1], v[1], w), bb = blend8(g[2], v[2], w);
+            put(r * W + c, blend8(d[0], rr, lvl), blend8(d[1], gg, lvl), blend8(d[2], bb, lvl));
+        }
+}
+
+static void fx_fire(void)
+{
+    uint8_t *h = ST->a;                     /* heat[row][col], row 0 = top */
+    for (int c = 0; c < W; c++) {
+        for (int r = 0; r < ROWS; r++) {    /* cool, harder towards the top */
+            uint8_t cool = (uint8_t)((((rnd() & 255) * 30) >> 8) + 22 + (ROWS - 1 - r) * 6);
+            h[r * W + c] = h[r * W + c] > cool ? h[r * W + c] - cool : 0;
+        }
+        for (int r = 0; r < ROWS - 1; r++) { /* rise: take from row below and its neighbours */
+            int cl = c > 0 ? c - 1 : c, cr = c < W - 1 ? c + 1 : c;
+            h[r * W + c] = (uint8_t)((h[(r + 1) * W + c] * 2u + h[(r + 1) * W + cl] + h[(r + 1) * W + cr]) >> 2);
+        }
+        if ((rnd() & 3) == 0) {             /* sparks in the bottom row */
+            int i = (ROWS - 1) * W + c;
+            h[i] = qadd8(h[i], 150 + (rnd() & 95));
+        }
+    }
+    for (int i = 0; i < NLED; i++) {        /* heat -> black, red, orange, yellow, white */
+        uint8_t t = h[i];
+        if (t < 85)       put(i, t * 3, 0, 0);
+        else if (t < 170) put(i, 255, (t - 85) * 3, 0);
+        else              put(i, 255, 255, (t - 170) * 2);
+    }
+}
+
+static void fx_ocean(uint32_t p)
+{
+    static const uint8_t deep[3] = {0, 18, 110}, aqua[3] = {0, 190, 210};
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            uint8_t a = sin8(c * 16 + r * 22 + p), b = sin8(c * 7 - r * 34 + p * 2 + 60);
+            uint8_t w = (uint8_t)((a + b) >> 1);
+            int i = r * W + c;
+            put_blend(i, deep, aqua, w, 255);
+            if (a > 225 && b > 200) put(i, 200, 240, 255);   /* foam */
+        }
+}
+
+static void fx_sunset(uint32_t p)
+{
+    static const uint8_t top[3] = {90, 10, 140}, mid[3] = {230, 40, 70}, low[3] = {255, 140, 10};
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            int y = r * 51 + (sin8(c * 10 + p) - 128) / 3;    /* 0 (top) .. 255 (bottom) */
+            if (y < 0) y = 0;
+            if (y > 255) y = 255;
+            int i = r * W + c;
+            if (y < 128) put_blend(i, top, mid, (uint8_t)(y * 2), 255);
+            else         put_blend(i, mid, low, (uint8_t)((y - 128) * 2), 255);
+        }
+}
+
+static void streams(uint8_t base_r, uint8_t base_g, uint8_t base_b,
+                    uint8_t tr, uint8_t tg, uint8_t tb, uint8_t decay, uint32_t step, int head_white, uint32_t revive)
+{
+    uint8_t *a = ST->a;
+    for (int i = 0; i < NLED; i++) a[i] = scale8(a[i], decay);
+    for (int c = 0; c < COLS; c++) {
+        uint16_t old = ST->colpos[c];
+        uint16_t np = (uint16_t)(old + ((ST->colspd[c] * step) >> 6));
+        if (np >= (ROWS + 4) * 16 || ST->colspd[c] == 0) {  /* respawn above the top */
+            np = 0; ST->colspd[c] = 4 + (rnd() & 15);
+            if (rnd() & 1) ST->colspd[c] = 0;               /* idle column for a while */
+        }
+        ST->colpos[c] = np;
+        int r = np >> 4;
+        if (r < ROWS) a[r * W + c] = 255;
+    }
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            int i = r * W + c; uint8_t v = a[i];
+            uint8_t rr = qadd8(base_r, scale8(tr, v)), gg = qadd8(base_g, scale8(tg, v)), bb = qadd8(base_b, scale8(tb, v));
+            if (head_white && v == 255) { rr = 180; gg = 255; bb = 180; }
+            put(i, rr, gg, bb);
+        }
+    if ((rnd() & revive) == 0) { int c = rnd() % COLS; if (!ST->colspd[c]) ST->colspd[c] = 4 + (rnd() & 15); }
+}
+
+static void fx_constellation(uint32_t p)
+{
+    for (int i = 0; i < NLED; i++) {
+        uint32_t seed = i * 2654435761u;
+        uint8_t star = (seed >> 24) < 70;                /* ~27 % of keys are stars */
+        if (!star) { put(i, 2, 3, 18); continue; }
+        uint8_t ph = (uint8_t)(seed >> 8), sp = 1 + ((seed >> 16) & 3);
+        uint8_t s = sin8(ph + ((p * sp) >> 1));
+        uint8_t lvl = scale8(s, s);                      /* sharpen */
+        put(i, qadd8(2, scale8(220, lvl)), qadd8(3, scale8(210, lvl)), qadd8(18, scale8(255, lvl)));
+    }
+}
+
+static void fx_twinkle(uint32_t step)
+{
+    uint8_t *a = ST->a, *h = ST->h;
+    int births = 1 + (step >> 6);
+    for (int k = 0; k < births; k++) if ((rnd() & 3) == 0) { int i = rnd() % NLED; a[i] = 255; h[i] = (uint8_t)rnd(); }
+    for (int i = 0; i < NLED; i++) { a[i] = scale8(a[i], 244); hue(h[i], a[i], i); }
+}
+
+static void fx_trails(uint32_t p)
+{
+    static const uint8_t bed[3] = {30, 8, 70}, amber[3] = {255, 150, 30};
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            int head = ((p * 3) >> 2) % 340;             /* 0..340 in 1/16 columns*... */
+            int x = c * 16 + r * 6;
+            int d = head - x;
+            if (d < 0) d += 340;
+            uint8_t w = d < 96 ? (uint8_t)(255 - d * 255 / 96) : 0;  /* tail behind the head */
+            put_blend(r * W + c, bed, amber, w, 255);
+        }
+}
+
+static void fx_comet(uint32_t step)
+{
+    uint8_t *a = ST->a, *h = ST->h;
+    for (int i = 0; i < NLED; i++) a[i] = scale8(a[i], 225);
+    /* head follows a serpentine path over the 6x15 grid */
+    uint32_t pos = (ST->t >> 7) % (ROWS * COLS);
+    int r = pos / COLS, c = pos % COLS;
+    if (r & 1) c = COLS - 1 - c;
+    int i = r * W + c;
+    a[i] = 255; h[i] = (uint8_t)(ST->t >> 5);
+    (void)step;
+    for (int k = 0; k < NLED; k++) hue(h[k], a[k], k);
+}
+
+static void fx_ripple_rainbow(uint32_t p)
+{
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            uint8_t d = dist8((c - 7) * 16, (r * 2 - 5) * 10);
+            hue((uint8_t)(d * 2 - p), 255, r * W + c);
+        }
+}
+
+static void fx_scanner(uint32_t p)
+{
+    uint8_t *a = ST->a;
+    uint8_t tri = (p & 255) < 128 ? (p & 127) * 2 : (255 - (p & 255)) * 2;
+    int x = tri * (COLS - 1) * 16 / 254;            /* 1/16 columns */
+    for (int c = 0; c < W; c++) {
+        int d = c * 16 - x; if (d < 0) d = -d;
+        uint8_t v = d < 24 ? (uint8_t)(255 - d * 10) : 0;
+        for (int r = 0; r < ROWS; r++) { int i = r * W + c; a[i] = v > scale8(a[i], 200) ? v : scale8(a[i], 200); }
+    }
+    for (int i = 0; i < NLED; i++) put(i, a[i], scale8(a[i], 40), 0);
+}
+
+static void fx_checker(uint32_t p)
+{
+    uint8_t w = sin8(p);
+    uint8_t h1 = (uint8_t)(p >> 3), h2 = h1 + 128;
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            int odd = (r + c) & 1;
+            uint8_t lvl = odd ? w : 255 - w;
+            hue(odd ? h1 : h2, qadd8(20, scale8(lvl, 235)), r * W + c);
+        }
+}
+
+static void fx_key_ripple(uint32_t step, uint32_t p)
+{
+    for (int r = 0; r < ROWS; r++)                   /* very dim drifting backdrop */
+        for (int c = 0; c < W; c++) hue((uint8_t)(c * 6 + p / 2), 14, r * W + c);
+    for (int k = 0; k < NRIP; k++) {
+        if (!ST->rip[k].live) continue;
+        uint16_t age = ST->rip[k].age = (uint16_t)(ST->rip[k].age + (step >> 2) + 2);
+        int radius = age >> 2;                       /* in 1/16 keys */
+        if (radius > 22 * 16) { ST->rip[k].live = 0; continue; }
+        int lr = ST->rip[k].led / W, lc = ST->rip[k].led % W;
+        uint8_t fade = radius < 255 ? 255 - radius : 0;
+        for (int r = 0; r < ROWS; r++)
+            for (int c = 0; c < W; c++) {
+                int d = dist8((c - lc) * 16, (r - lr) * 16) * 1;
+                int e = d - radius; if (e < 0) e = -e;
+                if (e < 14) {
+                    uint8_t v = scale8((uint8_t)(255 - e * 18), fade);
+                    int i = r * W + c;
+                    uint32_t x = ST->rip[k].hue * 6u; uint8_t s = x >> 8, f = (uint8_t)x;
+                    uint8_t rr = s == 0 || s == 5 ? 255 : s == 1 ? 255 - f : s == 4 ? f : 0;
+                    uint8_t gg = s == 1 || s == 2 ? 255 : s == 0 ? f : s == 3 ? 255 - f : 0;
+                    uint8_t bb = s == 3 || s == 4 ? 255 : s == 2 ? f : s == 5 ? 255 - f : 0;
+                    R[i] = qadd8(R[i], scale8(rr, v)); G[i] = qadd8(G[i], scale8(gg, v)); B[i] = qadd8(B[i], scale8(bb, v));
+                }
+            }
+    }
+}
+
+static void fx_heatmap(void)
+{
+    uint8_t *h = ST->heat;
+    if ((ST->frame & 31) == 0) for (int i = 0; i < NLED; i++) if (h[i]) h[i]--;  /* slow cool-down */
+    for (int i = 0; i < NLED; i++) {
+        uint8_t t = h[i];
+        if (t < 64)       put(i, 0, t, 40 + t * 2);            /* blue -> cyan   */
+        else if (t < 128) put(i, 0, 64 + (t - 64) * 3, 168 - (t - 64) * 2); /* -> green */
+        else if (t < 192) put(i, (t - 128) * 4, 255, 40 - (t - 128) / 2);    /* -> yellow */
+        else              put(i, 255, 255 - (t - 192) * 4, 0);              /* -> red */
+    }
+}
+
+static void fx_plasma(uint32_t p)
+{
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            uint32_t v = sin8(c * 20 + p) + sin8(r * 37 - p) + sin8(c * 11 + r * 23 + (p >> 1))
+                       + sin8(dist8((c - 7) * 16, (r - 3) * 24) * 2 - p);
+            hue((uint8_t)(v >> 1), 255, r * W + c);
+        }
+}
+
+static void fx_lava(uint32_t step)
+{
+    if (ST->bvx[0] == 0 && ST->bvy[0] == 0)
+        for (int k = 0; k < 4; k++) {
+            ST->bx[k] = (int16_t)(rnd() % (COLS * 16)); ST->by[k] = (int16_t)(rnd() % (ROWS * 16));
+            ST->bvx[k] = (int16_t)((rnd() & 1 ? 1 : -1) * (3 + (rnd() & 3)));
+            ST->bvy[k] = (int16_t)((rnd() & 1 ? 1 : -1) * (2 + (rnd() & 3)));
+        }
+    for (int k = 0; k < 4; k++) {
+        int dx = ST->bvx[k] * (int)step / 64, dy = ST->bvy[k] * (int)step / 64;
+        ST->bx[k] += dx; ST->by[k] += dy;
+        if (ST->bx[k] < 0) { ST->bx[k] = 0; ST->bvx[k] = -ST->bvx[k]; }
+        if (ST->bx[k] > (COLS - 1) * 16) { ST->bx[k] = (COLS - 1) * 16; ST->bvx[k] = -ST->bvx[k]; }
+        if (ST->by[k] < 0) { ST->by[k] = 0; ST->bvy[k] = -ST->bvy[k]; }
+        if (ST->by[k] > (ROWS - 1) * 16) { ST->by[k] = (ROWS - 1) * 16; ST->bvy[k] = -ST->bvy[k]; }
+    }
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            uint32_t sum = 0;
+            for (int k = 0; k < 4; k++) {
+                uint8_t d = dist8(c * 16 - ST->bx[k], r * 16 - ST->by[k]);
+                if (d < 40) sum += ((40 - d) * (40 - d) * 43) >> 8;
+            }
+            uint8_t v = sum > 255 ? 255 : (uint8_t)sum;
+            int i = r * W + c;
+            put(i, qadd8(40, scale8(215, v)), scale8(v, v) / 2 + scale8(30, v), v > 230 ? (v - 230) * 4 : 0);
+        }
+}
+
+
+/* ---------- v4 effects ---------- */
+static void rgb_add(int i, uint8_t r, uint8_t g, uint8_t b)
+{
+    R[i] = qadd8(R[i], r); G[i] = qadd8(G[i], g); B[i] = qadd8(B[i], b); M[i] = 255;
+}
+
+/* strike engine: bursts of 1..3 flashes with a jagged bolt; draws on top of whatever is in R/G/B.
+   ST->h holds bolt intensity (do not combine with effects that use h). Waits are in frames. */
+static void lightning(int min_wait, int rnd_wait)
+{
+    uint8_t *h = ST->h;
+    if (ST->lwait) ST->lwait--;
+    else if (!ST->lpulses) { ST->lpulses = 1 + rnd() % 3; ST->lgap = 0; ST->lcol = 1 + rnd() % (COLS - 2); }
+    if (ST->lpulses) {
+        if (ST->lgap) ST->lgap--;
+        else {
+            ST->lflash = 120 + (rnd() & 127);
+            int c = ST->lcol;
+            for (int r = 0; r < ROWS; r++) {
+                int i = r * W + c;
+                h[i] = 255;
+                if ((rnd() & 3) == 0 && c + 1 < COLS) h[i + 1] = 170;
+                c += (int)(rnd() % 3) - 1;
+                if (c < 0) c = 0;
+                if (c > COLS - 1) c = COLS - 1;
+            }
+            ST->lpulses--; ST->lgap = 3 + (rnd() & 7);
+            if (!ST->lpulses) ST->lwait = (uint16_t)(min_wait + rnd() % rnd_wait);
+        }
+    }
+    uint8_t f = ST->lflash;
+    for (int i = 0; i < NLED; i++) {
+        uint8_t v = h[i];
+        rgb_add(i, qadd8(scale8(110, f), scale8(220, v)), qadd8(scale8(120, f), scale8(225, v)),
+                qadd8(scale8(170, f), scale8(255, v)));
+        h[i] = scale8(v, 175);
+    }
+    ST->lflash = scale8(f, 170);
+}
+
+/* ---------- local bolts: a crooked rod at a random spot, flickering 1..3 times ---------- */
+/* light drizzle so bolts stand out: few slow drops (~4 on the board), short dim tails */
+static void rain_light(uint32_t step)
+{
+    uint8_t *a = ST->a;
+    for (int i = 0; i < NLED; i++) a[i] = scale8(a[i], 160);
+    for (int c = 0; c < COLS; c++) {
+        if (!ST->colspd[c]) {                                   /* idle: start a drop now and then */
+            if (rnd() % 48 == 0) { ST->colspd[c] = 4 + (rnd() & 7); ST->colpos[c] = 0; }
+            continue;
+        }
+        ST->colpos[c] = (uint16_t)(ST->colpos[c] + ((ST->colspd[c] * step) >> 9));
+        int r = ST->colpos[c] >> 4;
+        if (r >= ROWS) { ST->colspd[c] = 0; continue; }
+        a[r * W + c] = 255;
+    }
+    for (int i = 0; i < NLED; i++) put(i, 0, scale8(40, a[i]), qadd8(3, scale8(130, a[i])));
+}
+
+static void bolt_new(void)
+{
+    int k = -1, old = 0, busy = 0;                             /* free slot, else steal the oldest bolt */
+    for (int j = 0; j < NBOLT; j++) {
+        if (!ST->bolt[j].pulses) { if (k < 0) k = j; continue; }
+        busy++;
+        if (ST->bolt[j].age > ST->bolt[old].age || !ST->bolt[old].pulses) old = j;
+    }
+    if (k < 0) k = old;
+    {
+        int c = (int)(rnd() % COLS), lean = (int)(rnd() % 3) - 1;
+        uint8_t top = (rnd() & 3) == 0 ? 1 : 0;
+        uint8_t len = (uint8_t)(3 + rnd() % (ROWS - 2 - top));      /* 3 .. rows left */
+        for (int r = 0; r < ROWS; r++) {
+            ST->bolt[k].col[r] = (uint8_t)c;
+            uint32_t x = rnd() & 7;
+            if (x < 3) c += lean;                                     /* gentle overall slant */
+            else if (x == 3) c += (rnd() & 1) ? 1 : -1;               /* occasional kink */
+            if (c < 0) c = 0;
+            if (c > COLS - 1) c = COLS - 1;
+        }
+        ST->bolt[k].top = top; ST->bolt[k].len = len;
+        ST->bolt[k].pulses = busy >= 3 ? 1 : 1 + rnd() % 3;     /* typing fast: single flash each */
+        ST->bolt[k].gap = 0; ST->bolt[k].age = 0;
+    }
+}
+
+static void bolts(void)
+{
+    uint8_t *h = ST->h;
+    for (int k = 0; k < NBOLT; k++) {
+        if (!ST->bolt[k].pulses) continue;
+        if (ST->bolt[k].age < 255) ST->bolt[k].age++;
+        if (ST->bolt[k].gap) { ST->bolt[k].gap--; continue; }
+        for (int r = ST->bolt[k].top; r < ST->bolt[k].top + ST->bolt[k].len && r < ROWS; r++) {
+            int c = ST->bolt[k].col[r], i = r * W + c;
+            h[i] = 255;
+            if (c > 0 && h[i - 1] < 50) h[i - 1] = 50;                /* faint glow beside the rod */
+            if (c < COLS - 1 && h[i + 1] < 50) h[i + 1] = 50;
+        }
+        ST->bolt[k].pulses--; ST->bolt[k].gap = (uint8_t)(2 + (rnd() & 3));
+    }
+    for (int i = 0; i < NLED; i++) {
+        uint8_t v = h[i];
+        if (v) rgb_add(i, scale8(210, v), scale8(220, v), scale8(255, v));
+        h[i] = scale8(v, 150);
+    }
+}
+
+static void fx_blackhole(uint32_t p)
+{
+    uint8_t *a = ST->a, *h = ST->h;
+    for (int i = 0; i < NLED; i++) a[i] = scale8(a[i], 215);
+    const int cx = 7 * 16, cy = 40;
+    for (int k = 0; k < 7; k++) {
+        uint8_t ang = (uint8_t)((p * (14 - k)) / 4 + k * 40);
+        int rx = (k + 1) * 15, ry = (k + 1) * 6;
+        int x = cx + ((sin8(ang + 64u) - 128) * rx) / 128, y = cy + ((sin8(ang) - 128) * ry) / 128;
+        int c = (x + 8) >> 4, r = (y + 8) >> 4;
+        if (c < 0 || c >= COLS || r < 0 || r >= ROWS) continue;
+        a[r * W + c] = 255; h[r * W + c] = (uint8_t)(k * 36 + (p >> 2));
+    }
+    for (int i = 0; i < NLED; i++) hue(h[i], a[i], i);
+    uint8_t core = qadd8(120, scale8(sin8(p * 2), 135));
+    put(2 * W + 7, core, core, core); put(3 * W + 7, core, core, core);
+}
+
+static void fx_meteor(uint32_t step)
+{
+    uint8_t *a = ST->a, *h = ST->h;
+    for (int i = 0; i < NLED; i++) if (rnd() & 3) a[i] = scale8(a[i], 200);   /* ragged, sparkly tails */
+    for (int k = 0; k < 4; k++) {
+        if (!ST->mvx[k] || ST->mx[k] < -32 || ST->my[k] > ROWS * 16 + 8) {
+            ST->mx[k] = (int16_t)(COLS * 16 + (rnd() % 160));
+            ST->my[k] = (int16_t)(rnd() % (4 * 16)) - 8;
+            ST->mvx[k] = 10 + (rnd() & 15); ST->mvy[k] = rnd() & 3; ST->mh[k] = (uint8_t)rnd();
+        }
+        ST->mx[k] -= (int16_t)(ST->mvx[k] * step / 170);
+        ST->my[k] += (int16_t)(ST->mvy[k] * step / 170);
+        int c = (ST->mx[k] + 8) >> 4, r = (ST->my[k] + 8) >> 4;
+        if (c >= 0 && c < COLS && r >= 0 && r < ROWS) { a[r * W + c] = 255; h[r * W + c] = ST->mh[k]; }
+    }
+    for (int i = 0; i < NLED; i++) hue(h[i], a[i], i);
+    for (int k = 0; k < 4; k++) {                                      /* white-hot heads */
+        int c = (ST->mx[k] + 8) >> 4, r = (ST->my[k] + 8) >> 4;
+        if (c >= 0 && c < COLS && r >= 0 && r < ROWS) rgb_add(r * W + c, 140, 140, 140);
+    }
+}
+
+static void fx_pacifica(uint32_t p)
+{
+    static const uint8_t pal[4][3] = {{0, 25, 100}, {0, 70, 140}, {5, 120, 150}, {20, 160, 170}};
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < W; c++) {
+            uint32_t rr = 0, gg = 3, bb = 14;
+            uint8_t w[4];
+            w[0] = sin8(c * 9 + r * 13 + p);
+            w[1] = sin8(c * 14 - r * 20 - (p * 3) / 2 + 70);
+            w[2] = sin8(c * 22 + r * 31 + p * 2 + 140);
+            w[3] = sin8(c * 5 - r * 7 - (p >> 1) + 200);
+            for (int k = 0; k < 4; k++) {
+                uint8_t amp = qadd8(90, scale8(sin8((p >> 2) + k * 64), 165));
+                uint8_t lvl = scale8(scale8(w[k], w[k]), amp);
+                rr += scale8(pal[k][0], lvl); gg += scale8(pal[k][1], lvl); bb += scale8(pal[k][2], lvl);
+            }
+            uint32_t lum = gg + bb;
+            if (lum > 330) { uint32_t x = (lum - 330) * 2; rr += x; gg += x / 2; bb += x / 2; }  /* whitecaps */
+            put(r * W + c, rr > 255 ? 255 : rr, gg > 255 ? 255 : gg, bb > 255 ? 255 : bb);
+        }
+}
+
+static void fx_polar(uint32_t p)
+{
+    static const uint8_t top[3] = {200, 30, 230}, low[3] = {20, 255, 90};
+    for (int c = 0; c < W; c++) {
+        uint8_t cur = (uint8_t)((sin8(c * 18 + (p >> 1)) + sin8(c * 7 - p + sin8(c * 31 + (p >> 2)) / 4)) >> 1);
+        uint32_t ii = (uint32_t)scale8(cur, cur) * 3 / 2 + 25;
+        uint8_t inten = ii > 255 ? 255 : (uint8_t)ii;
+        int lift = (sin8(c * 25 + p) - 128) / 4;            /* curtain hem sways up and down */
+        for (int r = 0; r < ROWS; r++) {
+            int y = r * 51 + lift;
+            if (y < 0) y = 0;
+            if (y > 255) y = 255;
+            uint8_t prof = y < 200 ? (uint8_t)(130 + y * 125 / 200) : (uint8_t)(255 - (y - 200) * 3);
+            uint8_t shimmer = (uint8_t)(190 + (sin8(r * 40 + c * 20 - p * 3) >> 2));
+            uint8_t lvl = scale8(scale8(inten, prof), shimmer);
+            int i = r * W + c;
+            put(i, qadd8(0, scale8(blend8(top[0], low[0], (uint8_t)y), lvl)),
+                   qadd8(1, scale8(blend8(top[1], low[1], (uint8_t)y), lvl)),
+                   qadd8(8, scale8(blend8(top[2], low[2], (uint8_t)y), lvl)));
+        }
+    }
+}
+
+static void fx_candle(void)
+{
+    uint8_t *a = ST->a;
+    if ((ST->frame & 3) == 0) ST->ctarget = (int16_t)(150 + rnd() % 106);
+    if ((rnd() & 127) == 0) ST->ctarget = (int16_t)(50 + (rnd() & 63));   /* draught */
+    ST->clevel += (ST->ctarget - ST->clevel) / 3;
+    for (int i = 0; i < NLED; i++) {
+        a[i] = blend8(a[i], (uint8_t)rnd(), 50);                            /* per-flame wobble */
+        uint8_t v = scale8((uint8_t)ST->clevel, (uint8_t)(190 + (a[i] >> 2)));
+        put(i, v, scale8(v, (uint8_t)(40 + v / 3)), scale8(v, v / 24));
+    }
+}
+
+/* single colour (Fn colour key 0..7): keep the pattern's brightness, use the chosen palette colour */
+static void tint(void)
+{
+    if (S[0] >= 8) return;
+    const uint8_t *c = PAL + S[0] * 3;
+    for (int i = 0; i < NLED; i++) {
+        uint8_t l = R[i] > G[i] ? R[i] : G[i];
+        if (B[i] > l) l = B[i];
+        R[i] = scale8(c[0], l); G[i] = scale8(c[1], l); B[i] = scale8(c[2], l);
+    }
+}
+
+/* ---------- glue ---------- */
+/* On-keyboard screen menu: 0x200001f4+9 is the selected menu entry; stock 0x106d2 turns it into the mode.
+   Menu order is modes 10..18, 0, 1..9, 19. The two menu key handlers (+1 at 0x11028, -1 at 0x1106c)
+   call 0x106d2 through these wrappers, which skip entries whose mode does not exist. */
+#define MENU ((volatile uint8_t *)0x200001f4)
+static int menu_mode(int v) { return v <= 8 ? v + 10 : v == 9 ? 0 : v <= 18 ? v - 9 : 19; }
+static void menu_step(int dir)
+{
+    int v = MENU[9];
+    if (v > 19) v = 9;
+    for (int n = 0; n < 20 && menu_mode(v) >= FIRST_MODE + NACTIVE; n++) v = (v + dir + 20) % 20;
+    MENU[9] = (uint8_t)v;
+    ((void (*)(void))(0x106d2 | 1))();
+}
+void fx_menu_next(void) { menu_step(1); }
+void fx_menu_prev(void) { menu_step(-1); }
+
+static int my_effect(void)
+{
+    uint8_t m = S[2];
+    if (m < FIRST_MODE || m >= FIRST_MODE + NACTIVE) return 0xff;
+    return ACTIVE[m - FIRST_MODE] == STOCK ? 0xff : ACTIVE[m - FIRST_MODE];
+}
+static int mode_allowed(uint8_t m)
+{
+    return m == 0 || m == 20 || m == 0x80 || (m >= FIRST_MODE && m < FIRST_MODE + NACTIVE);  /* 20 = per-key custom (saved/host 0x80) */
+}
+
+static void ensure_state(void);
+/* wraps every call of the stock init dispatcher 0xd9a2 */
+void fx_init(void)
+{
+    if (!mode_allowed(S[2]))
+        S[2] = 0;                           /* removed stock mode (any path: Fn, saved, host, reset) -> mode 0 */
+    ensure_state();
+    uint8_t col = S[0], same = S[2] == ST->initmode;
+    ST->initmode = S[2];
+    ((void (*)(void))(0xd9a2 | 1))();
+    if (my_effect() != 0xff) {
+        if (same) S[0] = col;               /* colour key: keep the index the Fn handler just chose */
+        else S[0] = 8;                      /* entering one of our modes: start colourful */
+        S[0xa] = 8;                         /* let the Fn colour key cycle 0..8 in our modes */
+        if (S[0] > 8) S[0] = 8;
+        S[1] = STOCK_HOOK_ID;               /* route the draw dispatcher to our wrapped case */
+        S16(0x26) = 0xa0;                   /* same base period as the stock Static init */
+        S[4] = 1;                           /* let stock 0xb100 recompute speed factor */
+    }
+}
+
+/* returns 1 when it drew the frame (current mode is one of ours) */
+static void ensure_state(void)
+{
+    if (ST->magic != MAGIC) {
+        uint8_t *z = (uint8_t *)ST;
+        for (unsigned k = 0; k < sizeof(state_t); k++) z[k] = 0;
+        ST->magic = MAGIC; ST->rng = 0x9e3779b9u; ST->mode = 0xff;
+        for (int k = 0; k < 18 * 8; k++) { uint8_t led = T2[k]; if (led < NLED) ST->real[led] = 1; }  /* includes LED 20 (extra LED, also used as "no key") */
+    }
+}
+
+int fx_draw(void)
+{
+    int fx = my_effect();
+    if (fx == 0xff) return 0;
+    ensure_state();
+    if (ST->mode != S[2]) {                  /* mode changed: reset per-effect scratch */
+        ST->mode = S[2];
+        for (int i = 0; i < NLED; i++) { ST->a[i] = 0; ST->h[i] = 0; }
+        for (int c = 0; c < COLS; c++) { ST->colpos[c] = (uint16_t)(rnd() % 96); ST->colspd[c] = 4 + (rnd() & 15); }
+        if (my_effect() == LIGHTNING || my_effect() == KEYBOLT) for (int c = 0; c < COLS; c++) ST->colspd[c] = 0;
+        for (int k = 0; k < 4; k++) ST->bvx[k] = ST->bvy[k] = 0, ST->mvx[k] = 0;
+        ST->lflash = ST->lpulses = 0; ST->lwait = 40; ST->presses = 0;
+        for (int k = 0; k < NBOLT; k++) ST->bolt[k].pulses = 0;
+        ST->clevel = ST->ctarget = 180;
+    }
+    S16(0x2a) = FRAME_TICKS;                 /* our own frame rate; stock reload uses +0x2a */
+    uint8_t factor = S[0x14] ? S[0x14] : 0x96; /* stock speed factor: 0x28 fast .. 0xff slow */
+    uint32_t step = 2560u / factor * 10u;     /* phase units per frame (FRAME_TICKS 20) */
+    ST->t += step; ST->frame++;
+    uint32_t p = ST->t >> 8;                  /* 0..255 per cycle */
+    int tinted = 0;
+    switch (fx) {
+    case AURORA:         fx_aurora(p); break;
+    case FIRE:           fx_fire(); break;
+    case OCEAN:          fx_ocean(p); break;
+    case SUNSET:         fx_sunset(p); break;
+    case MATRIX:         streams(0, 2, 0, 40, 255, 60, 210, step, 1, 7); break;
+    case RAIN:           streams(6, 4, 30, 30, 200, 255, 170, step, 0, 7); break;
+    case CONSTELLATION:  fx_constellation(p); break;
+    case TWINKLE:        fx_twinkle(step); break;
+    case TRAILS:         fx_trails(ST->t >> 6); break;
+    case COMET:          fx_comet(step); break;
+    case RIPPLE_RAINBOW: fx_ripple_rainbow(p * 2); break;
+    case SCANNER:        fx_scanner(ST->t >> 7); break;
+    case CHECKER:        fx_checker(p); break;
+    case KEY_RIPPLE:     fx_key_ripple(step, p); break;
+    case HEATMAP:        fx_heatmap(); break;
+    case PLASMA:         fx_plasma(p); break;
+    case LAVA:           fx_lava(step); break;
+    case STORM:          streams(0, 1, 10, 40, 110, 255, 190, step, 0, 7); tint(); tinted = 1; lightning(150, 350); break;
+    case BLACKHOLE:      fx_blackhole(p); break;
+    case LIGHTNING:      rain_light(step); tint(); tinted = 1;     /* bolts keep their own colour */
+                         if (ST->lwait) ST->lwait--;
+                         else { bolt_new(); if ((rnd() & 3) == 0) bolt_new(); ST->lwait = (uint16_t)(25 + rnd() % 130); }
+                         bolts(); break;
+    case METEOR:         fx_meteor(step); break;
+    case PACIFICA:       fx_pacifica(p); break;
+    case POLAR:          fx_polar(p); break;
+    case CANDLE:         fx_candle(); break;
+    case KEYBOLT:        rain_light(step); tint(); tinted = 1; while (ST->presses) { ST->presses--; bolt_new(); } bolts(); break;
+    default:             clear(); break;
+    }
+    if (!tinted) tint();
+    for (int i = 0; i < NLED; i++) if (!ST->real[i]) { R[i] = G[i] = B[i] = 0; M[i] = 0; }
+    return 1;
+}
+
+/* key event hook: called instead of stock 0x362a, then chains to it */
+void fx_key(void)
+{
+    uint8_t k = EV[5];
+    ensure_state();
+    if (EV[9]) {
+        if (ST->presses < NBOLT) ST->presses++;
+        uint8_t led = T2[T1[k * 2] * 8 + T1[k * 2 + 1]];
+        if (led < NLED && led != 20) {
+            int j = ST->rip_next++ & (NRIP - 1);
+            ST->rip[j].led = led; ST->rip[j].age = 0; ST->rip[j].live = 1; ST->rip[j].hue = (uint8_t)(ST->t >> 10);
+            ST->heat[led] = qadd8(ST->heat[led], 28);
+        }
+    }
+    ((void (*)(void))(0x362a | 1))();
+}

@@ -1,0 +1,766 @@
+/* ---------- new screen UI (included from fx.c) ----------
+   Takes over the stock home pages (GIF page 0x0c and clock page 0x01) and draws our own design straight to the
+   LCD through the stock SPI0 helpers, in 16-row strips (no room for a full frame buffer).
+   Everything else (menus, pairing, volume ...) still goes to the stock display consumer 0xeef6. */
+#include "ui_font.h"
+
+#define PAGE        (*(volatile uint8_t *)0x200001f9)   /* stock menu page: 0x01 clock, 0x0c GIF home, 0x0d off */
+#define Q_HEAD      (*(volatile uint8_t *)0x200001de)
+#define Q_TAIL      (*(volatile uint8_t *)0x200001df)
+#define DISP_BLOCK  (*(volatile uint8_t *)0x200000b9)   /* stock skips the display when this is 5 */
+#define CONN        (*(volatile uint8_t *)0x200000e6)   /* 0 USB, 1 Bluetooth, 2 2.4G */
+#define BT_CH       (*(volatile uint8_t *)0x200000e7)
+#define OS          (*(volatile uint8_t *)0x2000004d)   /* 0 Windows (shown as Linux), 1 Mac, 2 iOS, 3 Android */
+#define LOCKS       (*(volatile uint8_t *)0x2000017c)   /* bit1 Caps Lock */
+#define CHARGING    (*(volatile uint8_t *)0x20000059)
+#define BAT_PCT     (*(volatile uint8_t *)0x200000f5)
+#define RTC_BUF     ((volatile uint8_t *)0x200025fc)    /* PCF8563 registers 2..8 (BCD), filled by 0x134d6 */
+#define CS_PORT     ((volatile uint32_t *)0x40046000)   /* LCD chip select: +0x28 clear, +0x24 set (bit 8) */
+#define SPI0_DR     (*(volatile uint32_t *)0x4001c01c)
+#define SPI0_SR     (*(volatile uint32_t *)0x4001c00c)
+
+#define MENU8(o)    (*(volatile uint8_t *)(0x200001f4 + (o)))
+#define TR          (MENU8(6) != 0)                     /* stock lang 1 (English) slot = Türkçe, 0 (Chinese) slot = English */
+#define T(tr, en)   (TR ? (tr) : (en))
+
+#define STRIP 16
+#define SBUF  ((uint16_t *)0x20005000)                  /* 128 x 16 RGB565 strip (4 KB, free RAM) */
+#define UI    ((ui_t *)0x20006000)
+#define UI_MAGIC 0x55494934u                            /* bump when ui_t changes */
+
+typedef struct {
+    uint32_t magic;
+    volatile uint32_t ms;            /* incremented by fx_systick (1 ms SysTick) */
+    uint32_t next_rtc, popup_until;
+    uint8_t active, dirty, popup, mode_prev, caps_prev, os_prev, conn_prev, bat_prev, chg_prev, min_prev, day_prev;
+    uint8_t sec, min, hour, day, mon, year, wday, rtc_ok;
+    int strip_y;
+    uint8_t page_prev, os_sel_prev, gif;
+    uint32_t menu_sig;
+    /* v19: strip-at-a-time drawing, latency counters, debounce menu */
+    uint8_t strips;                  /* bit i = 16-row strip i still to be sent */
+    uint8_t dbm;                     /* 0, 1 = Debounce row selected in Settings, 2 = editing it */
+    uint8_t dbv;                     /* threshold being edited (scan passes) */
+    uint8_t pad0;
+    uint32_t t_loop, t_scan, scan_sum, strips_sent;
+    uint32_t loop_max, disp_max, scan_max;
+    uint16_t scan_n, scan_avg;       /* average key-scan pass period, us */
+    uint32_t rtc_max, rtc_reads;     /* v20: RTC read cost */
+    uint32_t rgb_t; uint8_t rgb_pend[4];   /* v20: host colour waiting to be saved */
+} ui_t;
+
+enum { D_STATUS = 1, D_CLOCK = 2, D_CARD = 4, D_ALL = 0x80 };
+enum { POP_NONE, POP_MODE, POP_CAPS };
+
+/* theme "gece": RGB565 */
+#define RGB(r, g, b) ((uint16_t)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
+#define C_BG   RGB(8, 9, 12)
+#define C_CARD RGB(22, 24, 30)
+#define C_TEXT RGB(242, 242, 245)
+#define C_DIM  RGB(130, 134, 145)
+#define C_ACC  RGB(110, 231, 183)
+#define C_RED  RGB(255, 90, 90)
+
+#define sy0 (UI->strip_y)                /* first row of the strip being rendered */
+
+/* ---- pixel primitives on the strip ---- */
+static uint16_t blend(uint16_t d, uint16_t s, int a)      /* a = 0..16 */
+{
+    if (a >= 16) return s;
+    if (a <= 0) return d;
+    uint32_t dr = d >> 11, dg = (d >> 5) & 63, db = d & 31, sr = s >> 11, sg = (s >> 5) & 63, sb = s & 31;
+    dr += ((sr - dr) * a) >> 4; dg += ((sg - dg) * a) >> 4; db += ((sb - db) * a) >> 4;
+    return (uint16_t)((dr << 11) | (dg << 5) | db);
+}
+static void px(int x, int y, uint16_t c, int a)
+{
+    y -= sy0;
+    if ((unsigned)x >= 128 || (unsigned)y >= STRIP) return;
+    SBUF[y * 128 + x] = blend(SBUF[y * 128 + x], c, a);
+}
+static void rect(int x0, int y0, int x1, int y1, uint16_t c)    /* inclusive */
+{
+    if (y0 < sy0) y0 = sy0;
+    if (y1 > sy0 + STRIP - 1) y1 = sy0 + STRIP - 1;
+    if (x0 < 0) x0 = 0;
+    if (x1 > 127) x1 = 127;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++) SBUF[(y - sy0) * 128 + x] = c;
+}
+/* anti-aliased rounded rectangle, corners of radius r, 4x4 supersampled */
+static void rrect(int x0, int y0, int x1, int y1, int r, uint16_t c)
+{
+    if (y1 < sy0 || y0 > sy0 + STRIP - 1) return;
+    int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    for (int y = y0; y <= y1; y++) {
+        if (y < sy0 || y >= sy0 + STRIP) continue;
+        for (int x = x0; x <= x1; x++) {
+            int cx = x < x0 + r ? x0 + r : x > x1 - r ? x1 - r + 1 : -1;
+            int cy = y < y0 + r ? y0 + r : y > y1 - r ? y1 - r + 1 : -1;
+            if (cx < 0 || cy < 0) { SBUF[(y - sy0) * 128 + x] = c; continue; }
+            int cov = 0;                                   /* corner pixel: count sub-samples inside */
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    int dx = (x * 4 + sx) * 2 + 1 - cx * 8, dy = (y * 4 + sy) * 2 + 1 - cy * 8;
+                    if (dx * dx + dy * dy <= r * r * 64) cov++;
+                }
+            px(x, y, c, cov);
+        }
+    }
+}
+
+/* ---- text ---- */
+static const glyph_t *glyph(const font_t *f, uint16_t cp)
+{
+    int lo = 0, hi = f->n - 1;
+    while (lo <= hi) {
+        int m = (lo + hi) >> 1;
+        if (f->g[m].cp == cp) return &f->g[m];
+        if (f->g[m].cp < cp) lo = m + 1; else hi = m - 1;
+    }
+    return 0;
+}
+static uint16_t utf8(const char **p)
+{
+    const uint8_t *s = (const uint8_t *)*p;
+    uint16_t c = s[0];
+    if (c >= 0xc0 && s[1]) { c = ((c & 0x1f) << 6) | (s[1] & 0x3f); *p += 2; }
+    else *p += 1;
+    return c;
+}
+static int text_w(const font_t *f, const char *s)
+{
+    int w = 0;
+    while (*s) { const glyph_t *g = glyph(f, utf8(&s)); if (g) w += g->adv; }
+    return w;
+}
+/* align: 0 left, 1 centre, 2 right of x; y = baseline */
+static void text(const font_t *f, int x, int y, const char *s, uint16_t c, int align)
+{
+    if (align) x -= text_w(f, s) >> (align == 1 ? 1 : 0);
+    if (y - f->asc > sy0 + STRIP || y + f->desc < sy0) return;
+    while (*s) {
+        const glyph_t *g = glyph(f, utf8(&s));
+        if (!g) continue;
+        const uint8_t *b = f->bits + g->off;
+        for (int j = 0; j < g->h; j++) {
+            int yy = y + g->yo + j;
+            if (yy < sy0 || yy >= sy0 + STRIP) continue;
+            for (int i = 0; i < g->w; i++) {
+                int k = j * g->w + i, a = (b[k >> 1] >> ((k & 1) ? 0 : 4)) & 15;
+                if (a) px(x + g->xo + i, yy, c, a + (a >> 3));
+            }
+        }
+        x += g->adv;
+    }
+}
+/* vertical centre of a font's digits/caps -> baseline */
+static int vc(const font_t *f, int cy)
+{
+    const glyph_t *g = glyph(f, '0');
+    return g ? cy - (g->yo + g->h / 2) : cy;
+}
+
+/* ---- LCD output ---- */
+static void spi_tx(uint8_t v)
+{
+    SPI0_DR = v;
+    while (SPI0_SR & 0x10) {}
+    (void)SPI0_DR;
+}
+static void flush_strip(int rows)
+{
+    ((void (*)(int, int, int, int))(0x6906 | 1))(0, sy0, 127, sy0 + rows - 1);
+    CS_PORT[0x28 / 4] = 0x100;                           /* chip select held low for the whole strip */
+    for (int i = 0; i < rows * 128; i++) { uint16_t v = SBUF[i]; spi_tx(v >> 8); spi_tx(v); }
+    CS_PORT[0x24 / 4] = 0x100;
+}
+
+/* ---- content ---- */
+static const char *const MODE_NAME_EN[] = {
+    "Static", "Rain + Storm", "Black Hole", "Lightning", "Falling Light", "Meteor", "Pacifica",
+    "Polar Lights", "Candle", "Key Lightning" };
+static const char *const MODE_DESC_EN[] = {
+    "Single colour", "Rain and lightning", "Light drawn to the centre", "Random flashes", "Light falling down",
+    "Shooting stars", "Ocean waves", "Northern lights", "Flickering flame", "A bolt on every key" };
+static const char *const DAYS_EN[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+static const char *const MONTHS_EN[] = { "January", "February", "March", "April", "May", "June", "July", "August",
+                                         "September", "October", "November", "December" };
+static const char *const MODE_NAME[] = {
+    "Sabit", "Yağmur + Şimşek", "Kara Delik", "Şimşek", "Düşen Işıklar", "Meteor", "Pacifica",
+    "Kutup Işıkları", "Mum", "Tuşla Şimşek" };
+static const char *const MODE_DESC[] = {
+    "Tek renk", "Yağmur ve şimşek", "Merkeze akan ışık", "Rastgele çakımlar", "Yukarıdan düşen ışık",
+    "Kuyruklu yıldızlar", "Okyanus dalgaları", "Kuzey ışıkları", "Titreyen alev", "Her tuşta bir şimşek" };
+static const char *const DAYS[] = { "Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi" };
+static const char *const MONTHS[] = { "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos",
+                                      "Eylül", "Ekim", "Kasım", "Aralık" };
+
+static char *sput(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
+static char *num(char *p, int v, int digits)
+{
+    char t[6]; int n = 0;
+    do { t[n++] = '0' + v % 10; v /= 10; } while (v || n < digits);
+    while (n) *p++ = t[--n];
+    *p = 0;
+    return p;
+}
+static int mode_now(void) { int m = S[2]; return m == 20 ? -1 : m; }
+static const char *mode_name(int m)
+{
+    if (m < 0) return T("Özel", "Custom");
+    if (m < (int)(sizeof MODE_NAME / sizeof *MODE_NAME)) return T(MODE_NAME[m], MODE_NAME_EN[m]);
+    return T("Kapalı", "Off");
+}
+
+static void battery(int x, int y)
+{
+    int pct = BAT_PCT > 100 ? 100 : BAT_PCT;
+    rrect(x, y, x + 17, y + 8, 2, C_DIM);
+    rrect(x + 1, y + 1, x + 16, y + 7, 2, C_BG);
+    rect(x + 18, y + 3, x + 19, y + 5, C_DIM);
+    int w = (14 * pct + 50) / 100; if (w < 1) w = 1;
+    rrect(x + 2, y + 2, x + 1 + w, y + 6, 1, pct > 20 || CHARGING ? C_ACC : C_RED);
+    if (CHARGING) {                                        /* small bolt */
+        static const int8_t bolt[][2] = {{9,1},{8,2},{7,3},{6,4},{7,4},{8,4},{9,4},{10,4},{9,5},{8,6},{7,7}};
+        for (unsigned i = 0; i < sizeof bolt / 2; i++) px(x + bolt[i][0], y + bolt[i][1], C_TEXT, 16);
+    }
+}
+
+static void status_bar(void)
+{
+    if (sy0 > 20) return;
+    const char *os = OS == 3 ? "AND" : "LNX";
+    int w = text_w(&f_small, os);
+    rrect(6, 5, 6 + w + 8, 16, 5, C_ACC);
+    text(&f_small, 10, vc(&f_small, 10), os, C_BG, 0);
+    char b[8], *p = b;
+    if (CONN == 0) sput(p, "USB");
+    else if (CONN == 2) sput(p, "2.4G");
+    else { p = sput(p, "BT"); int c = BT_CH == 4 ? 3 : BT_CH; if (c >= 1 && c <= 3) { *p++ = ' '; num(p, c, 1); } }
+    text(&f_small, 97, vc(&f_small, 10), b, C_DIM, 2);
+    battery(102, 6);
+}
+
+static void home(void)
+{
+    status_bar();
+    char b[32], *p;
+    if (UI->rtc_ok) {
+        p = num(b, UI->hour, 2); *p++ = ':'; num(p, UI->min, 2);
+    } else sput(b, "--:--");
+    text(&f_clock, 64, vc(&f_clock, 50), b, C_TEXT, 1);
+    if (UI->rtc_ok) {
+        if (TR) { p = sput(b, DAYS[UI->wday]); p = sput(p, ", "); p = num(p, UI->day, 1); *p++ = ' '; sput(p, MONTHS[(UI->mon + 11) % 12]); }
+        else { p = sput(b, DAYS_EN[UI->wday]); p = sput(p, ", "); p = sput(p, MONTHS_EN[(UI->mon + 11) % 12]); *p++ = ' '; num(p, UI->day, 1); }
+        text(&f_date, 64, vc(&f_date, 75), b, C_DIM, 1);
+    }
+    rrect(6, 94, 121, 121, 8, C_CARD);
+    rrect(13, 103, 21, 111, 4, C_ACC);
+    int m = mode_now();
+    text(&f_body, 27, vc(&f_body, 107), mode_name(m), C_TEXT, 0);
+    if (m >= 0) {
+        num(b, m, 1);
+        if (27 + text_w(&f_body, mode_name(m)) + 4 + text_w(&f_date, b) <= 115)   /* long names: no number */
+            text(&f_date, 115, vc(&f_date, 107), b, C_DIM, 2);
+    }
+}
+
+static void mode_screen(void)
+{
+    status_bar();
+    int m = mode_now();
+    text(&f_small, 64, vc(&f_small, 36), T("IŞIK MODU", "LIGHT MODE"), C_DIM, 1);
+    const char *nm = mode_name(m);
+    if (text_w(&f_title, nm) <= 120) text(&f_title, 64, vc(&f_title, 60), nm, C_TEXT, 1);
+    else text(&f_sub, 64, vc(&f_sub, 60), nm, C_TEXT, 1);
+    if (m >= 0 && m < (int)(sizeof MODE_DESC / sizeof *MODE_DESC))
+        text(&f_date, 64, vc(&f_date, 82), T(MODE_DESC[m], MODE_DESC_EN[m]), C_DIM, 1);
+    int n = NACTIVE + FIRST_MODE, x0 = 64 - (n * 8) / 2 + 2;
+    for (int i = 0; i < n; i++) {
+        int x = x0 + i * 8;
+        if (i == m) rrect(x - 2, 104, x + 6, 108, 2, C_ACC);
+        else rrect(x, 104, x + 4, 108, 2, C_CARD);
+    }
+}
+
+static void caps_screen(void)
+{
+    if (PAGE == 0x01) home();
+    rect(0, 24, 127, 88, C_BG);
+    int on = (LOCKS >> 1) & 1;
+    rrect(14, 40, 113, 84, 10, on ? C_ACC : C_DIM);
+    rrect(15, 41, 112, 83, 9, C_CARD);
+    text(&f_body, 64, vc(&f_body, 56), "Aa", on ? C_ACC : C_DIM, 1);
+    text(&f_small, 64, vc(&f_small, 72), on ? T("BÜYÜK HARF AÇIK", "CAPS LOCK ON") : T("BÜYÜK HARF KAPALI", "CAPS LOCK OFF"), C_TEXT, 1);
+}
+
+/* ---- menu pages (stock page id in MENU8(5); selections in the stock menu struct) ---- */
+enum { PG_CLOCK = 1, PG_CONFIG = 2, PG_EFFECT = 3, PG_COLOUR = 4, PG_BRIGHT = 5, PG_SPEED = 6, PG_CONNECT = 8,
+       PG_SYSTEM = 9, PG_VOLUME = 0x0a, PG_LANG = 0x0b, PG_HOME = 0x0c };
+static int is_menu(int p) { return (p >= PG_CONFIG && p <= PG_SPEED) || (p >= PG_CONNECT && p <= PG_LANG); }
+
+static const uint8_t COL_RGB[9][3] = { {0,0,0}, {255,45,45}, {255,140,20}, {255,215,0}, {40,220,90}, {0,210,230},
+                                       {50,100,255}, {190,80,255}, {245,245,245} };
+static const char *const COL_TR[9] = { "Renkli", "Kırmızı", "Turuncu", "Sarı", "Yeşil", "Turkuaz", "Mavi", "Mor", "Beyaz" };
+static const char *const COL_EN[9] = { "Rainbow", "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "White" };
+static uint16_t col565(int i) { return RGB(COL_RGB[i][0], COL_RGB[i][1], COL_RGB[i][2]); }
+
+static void title(const char *t)
+{
+    text(&f_sub, 8, vc(&f_sub, 13), t, C_TEXT, 0);
+}
+/* one list row; sel = highlighted */
+static void row(int y, const char *k, const char *v, int sel)
+{
+    if (sel) {
+        rrect(4, y, 123, y + 14, 5, C_CARD);
+        rrect(4, y + 3, 6, y + 11, 1, C_ACC);
+    }
+    text(&f_date, 11, vc(&f_date, y + 7), k, sel ? C_TEXT : C_DIM, 0);
+    if (v) text(&f_small, 118, vc(&f_small, y + 7), v, sel ? C_ACC : C_DIM, 2);
+}
+static int menu_mode_of(int v) { return v <= 8 ? v + 10 : v == 9 ? 0 : v <= 18 ? v - 9 : 19; }
+static int os_sel(void) { return MENU8(0xd) == 3 ? 1 : 0; }
+
+static void bar6(int y, int level)                  /* 6 segment level bar, level 0..5 */
+{
+    for (int i = 0; i < 6; i++) {
+        int x = 12 + i * 18;
+        rrect(x, y, x + 14, y + 7, 3, i <= level ? C_ACC : C_CARD);
+    }
+}
+
+static const char *const PCT[6] = { "%0", "%20", "%40", "%60", "%80", "%100" };
+static const char *const PCT_EN[6] = { "0%", "20%", "40%", "60%", "80%", "100%" };
+static const char *const SPD_TR[6] = { "Çok yavaş", "Yavaş", "Orta", "Hızlı", "Çok hızlı", "En hızlı" };
+static const char *const SPD_EN[6] = { "Very slow", "Slow", "Medium", "Fast", "Very fast", "Fastest" };
+
+#define DB_RAW (*(volatile uint8_t *)0x20000052)
+#define DB_MIN 2
+#define DB_MAX 12
+uint32_t fx_dbthr_c(void);
+static int db_thr(void) { return (int)fx_dbthr_c(); }
+static void db_label(char *p, int thr)                /* "4.1 ms" from the measured scan pass time, else "5 tur" */
+{
+    uint32_t us = (uint32_t)(thr - 1) * UI->scan_avg;
+    if (!UI->scan_avg) { p = num(p, thr, 1); sput(p, T(" tur", " passes")); return; }
+    p = num(p, (int)(us / 1000), 1); *p++ = '.'; p = num(p, (int)(us % 1000 / 100), 1); sput(p, " ms");
+}
+
+static void page_config(void)
+{
+    title(T("Ayarlar", "Settings"));
+    char nb[12];
+    int sel = MENU8(7);
+    const char *v_os = OS == 3 ? "Android" : "Linux";
+    const char *v_col = S[0] == 0xff ? T("Özel", "Custom") : S[0] >= 8 ? T(COL_TR[0], COL_EN[0]) : T(COL_TR[S[0] + 1], COL_EN[S[0] + 1]);
+    num(nb, S[2], 1);
+    int bl = MENU8(0xa) > 5 ? 5 : MENU8(0xa), sl = MENU8(0xb) > 5 ? 5 : MENU8(0xb);
+    char db[12];
+    db_label(db, db_thr());
+    const char *k[8] = { T("Sistem", "System"), T("Işık modu", "Light mode"), T("Renk", "Colour"),
+                         T("Parlaklık", "Brightness"), T("Hız", "Speed"), T("Ses", "Volume"), T("Dil", "Language"),
+                         "Debounce" };
+    const char *v[8] = { v_os, nb, v_col, 0, 0, 0, T("Türkçe", "English"), db };
+    (void)bl; (void)sl;
+    if (UI->dbm) sel = 8;
+    int first = sel > 7 ? sel - 6 : 1;                  /* 7 rows fit: scroll by one for the 8th */
+    for (int i = 0; i < 7; i++) row(25 + i * 14, k[first - 1 + i], v[first - 1 + i], sel == first + i);
+}
+
+static void page_debounce(void)
+{
+    title("Debounce");
+    char b[12];
+    db_label(b, UI->dbv);
+    text(&f_title, 64, vc(&f_title, 52), b, C_TEXT, 1);
+    char t[40], *p = t;
+    p = num(p, UI->dbv - 1, 1); p = sput(p, T(" tarama turu", " scan passes"));
+    text(&f_small, 64, vc(&f_small, 74), t, C_DIM, 1);
+    p = sput(t, T("Varsayılan ", "Default ")); db_label(p, 5);
+    text(&f_small, 64, vc(&f_small, 88), t, C_DIM, 1);
+    int lv = UI->dbv - DB_MIN;                          /* 0..10 */
+    for (int i = 0; i <= DB_MAX - DB_MIN; i++) {
+        int x = 14 + i * 9;
+        rrect(x, 100, x + 6, 104, 2, i <= lv ? C_ACC : C_CARD);
+    }
+    text(&f_small, 64, vc(&f_small, 117), T("Bas: kaydet", "Press: save"), C_DIM, 1);
+}
+
+static void page_effect(void)
+{
+    title(T("Işık modu", "Light mode"));
+    int n = NACTIVE + FIRST_MODE, cur = menu_mode_of(MENU8(9));
+    if (cur >= n) cur = S[2] < n ? S[2] : 0;
+    int first = cur - 2; if (first > n - 6) first = n - 6; if (first < 0) first = 0;
+    char nb[4];
+    for (int i = 0; i < 6 && first + i < n; i++) {
+        int m = first + i; num(nb, m, 1);
+        row(25 + i * 16, mode_name(m), nb, m == cur);
+    }
+}
+
+static void page_colour(void)
+{
+    title(T("Renk", "Colour"));
+    int sel = MENU8(8); if (sel > 8) sel = 0;
+    for (int i = 0; i < 9; i++) {
+        int cx = 28 + (i % 3) * 36, cy = 38 + (i / 3) * 26;
+        if (i == sel) rrect(cx - 11, cy - 11, cx + 11, cy + 11, 11, C_ACC);
+        rrect(cx - 9, cy - 9, cx + 9, cy + 9, 9, C_BG);
+        if (i == 0) {                                   /* rainbow: three stacked bands */
+            rrect(cx - 8, cy - 8, cx + 8, cy + 8, 8, RGB(255, 60, 60));
+            rect(cx - 8, cy - 2, cx + 8, cy + 2, RGB(60, 220, 90));
+            rrect(cx - 8, cy + 3, cx + 8, cy + 8, 4, RGB(60, 110, 255));
+            rect(cx - 8, cy + 3, cx + 8, cy + 4, RGB(60, 110, 255));
+        } else rrect(cx - 8, cy - 8, cx + 8, cy + 8, 8, col565(i));
+    }
+    text(&f_body, 64, vc(&f_body, 117), T(COL_TR[sel], COL_EN[sel]), C_TEXT, 1);
+}
+
+static void page_level(const char *t, int level, const char *const *names)
+{
+    title(t);
+    if (level > 5) level = 5;
+    text(&f_title, 64, vc(&f_title, 58), names[level], C_TEXT, 1);
+    bar6(88, level);
+    text(&f_small, 14, vc(&f_small, 108), "-", C_DIM, 0);
+    text(&f_small, 114, vc(&f_small, 108), "+", C_DIM, 2);
+}
+static void page_connect(void)
+{
+    title(T("Bağlantı", "Connection"));
+    static const char *const k[6] = { "USB", "2.4G", "Bluetooth 1", "Bluetooth 2", "Bluetooth 3", 0 };
+    int sel = MENU8(0xc);
+    for (int i = 0; i < 6; i++) row(25 + i * 16, i == 5 ? T("Geri", "Back") : k[i], 0, sel == i);
+}
+
+static void page_system(void)
+{
+    title(T("Sistem", "System"));
+    int sel = os_sel();
+    const char *k[2] = { "Linux", "Android" };
+    for (int i = 0; i < 2; i++) {
+        int y = 32 + i * 34;
+        rrect(8, y, 119, y + 28, 8, sel == i ? C_CARD : C_BG);
+        if (sel == i) rrect(8, y, 119, y + 28, 8, C_ACC), rrect(9, y + 1, 118, y + 27, 7, C_CARD);
+        text(&f_body, 20, vc(&f_body, y + 14), k[i], sel == i ? C_TEXT : C_DIM, 0);
+        text(&f_small, 110, vc(&f_small, y + 14), i ? "AND" : "LNX", sel == i ? C_ACC : C_DIM, 2);
+    }
+    text(&f_small, 64, vc(&f_small, 112), T("Bas: seç", "Press to select"), C_DIM, 1);
+}
+
+static void page_volume(void)
+{
+    title(T("Ses", "Volume"));
+    rrect(40, 40, 87, 87, 24, C_CARD);
+    /* speaker glyph */
+    rect(52, 57, 57, 70, C_TEXT);
+    for (int i = 0; i < 8; i++) rect(58 + i, 57 - i, 58 + i, 70 + i, C_TEXT);
+    text(&f_body, 76, vc(&f_body, 64), "", C_TEXT, 0);
+    text(&f_title, 24, vc(&f_title, 64), "-", C_DIM, 1);
+    text(&f_title, 104, vc(&f_title, 64), "+", C_DIM, 1);
+    text(&f_small, 64, vc(&f_small, 106), T("Çevir: ses", "Turn: volume"), C_DIM, 1);
+    text(&f_small, 64, vc(&f_small, 118), T("Bas: geri", "Press: back"), C_DIM, 1);
+}
+
+static void page_lang(void)
+{
+    title(T("Dil", "Language"));
+    int tr = TR;
+    for (int i = 0; i < 2; i++) {
+        int y = 32 + i * 34, sel = (i == 0) == tr;
+        if (sel) rrect(8, y, 119, y + 28, 8, C_ACC), rrect(9, y + 1, 118, y + 27, 7, C_CARD);
+        text(&f_body, 20, vc(&f_body, y + 14), i ? "English" : "Türkçe", sel ? C_TEXT : C_DIM, 0);
+        text(&f_small, 110, vc(&f_small, y + 14), i ? "EN" : "TR", sel ? C_ACC : C_DIM, 2);
+    }
+}
+
+static void menu_page(int p)
+{
+    if (p == PG_CONFIG && UI->dbm == 2) { page_debounce(); return; }
+    switch (p) {
+    case PG_CONFIG: page_config(); break;
+    case PG_EFFECT: page_effect(); break;
+    case PG_COLOUR: page_colour(); break;
+    case PG_BRIGHT: page_level(T("Parlaklık", "Brightness"), MENU8(0xa), TR ? PCT : PCT_EN); break;
+    case PG_SPEED:  page_level(T("Hız", "Speed"), MENU8(0xb), TR ? SPD_TR : SPD_EN); break;
+    case PG_CONNECT: page_connect(); break;
+    case PG_SYSTEM: page_system(); break;
+    case PG_VOLUME: page_volume(); break;
+    case PG_LANG:   page_lang(); break;
+    }
+}
+
+/* Drawing is spread over the main loop: render() only marks 16-row strips, and every fx_display call sends
+   at most one of them (~2-3 ms), so the key scan (same loop) never waits for a whole 128x128 redraw. */
+static void render(int y0, int y1)
+{
+    for (int i = y0 / STRIP; i <= y1 / STRIP && i < 128 / STRIP; i++) UI->strips |= (uint8_t)(1 << i);
+}
+static void draw_strip(void)
+{
+    int i = 0;
+    while (!(UI->strips & (1 << i))) i++;
+    UI->strips &= (uint8_t)~(1 << i);
+    sy0 = i * STRIP;
+    for (int k = 0; k < 128 * STRIP; k++) SBUF[k] = C_BG;
+    if (is_menu(PAGE)) menu_page(PAGE);
+    else if (UI->popup == POP_MODE) mode_screen();
+    else if (UI->popup == POP_CAPS) caps_screen();
+    else home();
+    flush_strip(STRIP);
+    UI->strips_sent++;
+}
+
+/* ---- state ---- */
+static int bcd(uint8_t v) { return (v >> 4) * 10 + (v & 15); }
+static int weekday(int y, int m, int d)                  /* Sakamoto, 0 = Sunday */
+{
+    static const uint8_t t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (m < 3) y--;
+    return (y + y / 4 - y / 100 + y / 400 + t[(m - 1) % 12] + d) % 7;
+}
+static void read_rtc(void)
+{
+    ((void (*)(int, int, int))(0x134d6 | 1))(0xa2, 2, 7);
+    int s = bcd(RTC_BUF[0] & 0x7f), mi = bcd(RTC_BUF[1] & 0x7f), h = bcd(RTC_BUF[2] & 0x3f);
+    int d = bcd(RTC_BUF[3] & 0x3f), mo = bcd(RTC_BUF[5] & 0x1f), y = bcd(RTC_BUF[6]);
+    if (s > 59 || mi > 59 || h > 23 || d < 1 || d > 31 || mo < 1 || mo > 12) { UI->rtc_ok = 0; return; }
+    UI->sec = s; UI->min = mi; UI->hour = h; UI->day = d; UI->mon = mo; UI->year = y;
+    UI->wday = weekday(2000 + y, mo, d); UI->rtc_ok = 1;
+}
+
+static void ui_init(void)
+{
+    if (UI->magic == UI_MAGIC) return;
+    uint8_t *p = (uint8_t *)UI;
+    for (unsigned i = 0; i < sizeof(ui_t); i++) p[i] = 0;
+    UI->magic = UI_MAGIC;
+    UI->mode_prev = S[2]; UI->caps_prev = LOCKS & 2;
+}
+
+void fx_systick(void)
+{
+    if (UI->magic == UI_MAGIC) UI->ms++;
+    ((void (*)(void))(0x7e00 | 1))();
+}
+
+static int after(uint32_t t) { return (int32_t)(UI->ms - t) >= 0; }
+
+static uint32_t menu_sig(void)
+{
+    uint32_t h = PAGE;
+    for (int i = 6; i <= 0xd; i++) h = h * 31 + MENU8(i);
+    h = h * 31 + UI->dbm * 64 + UI->dbv + (UI->dbm == 2 ? UI->scan_avg / 100 * 4096 : 0);
+    return h * 31 + S[2] * 7 + S[0] * 3 + OS;
+}
+
+/* ---------- v19: latency counters ---------- */
+#define SYST_RVR (*(volatile uint32_t *)0xe000e014)
+#define SYST_CVR (*(volatile uint32_t *)0xe000e018)
+static uint32_t now_us(void)
+{
+    uint32_t m, c;
+    do { m = UI->ms; c = SYST_CVR; } while (m != UI->ms);
+    uint32_t r = SYST_RVR + 1;
+    return m * 1000u + (r - 1 - c) * 1000u / r;
+}
+
+static void display_body(void)
+{
+    int page = PAGE;
+    if (page == PG_SYSTEM) {                             /* Mac (1) and iOS (2) are skipped in the System menu */
+        int v = MENU8(0xd);
+        if (v == 1 || v == 2) MENU8(0xd) = UI->os_sel_prev == 0 ? (v == 1 ? 3 : 0) : (v == 2 ? 0 : 3);
+        UI->os_sel_prev = MENU8(0xd);
+    }
+    if (OS == 1 || OS == 2) OS = 0;                     /* Mac and iOS removed: Windows layout, shown as Linux */
+    if (page == PG_HOME && DISP_BLOCK != 5) {           /* the user's GIF page stays stock; only our popups cover it */
+        if (!UI->gif) { UI->gif = 1; UI->popup = POP_NONE; UI->mode_prev = S[2]; UI->caps_prev = LOCKS & 2; }
+        if (S[2] != UI->mode_prev) {
+            UI->mode_prev = S[2]; UI->popup = POP_MODE; UI->popup_until = UI->ms + 1600; UI->dirty = D_ALL;
+        }
+        if ((LOCKS & 2) != UI->caps_prev) {
+            UI->caps_prev = LOCKS & 2; UI->popup = POP_CAPS; UI->popup_until = UI->ms + 1300; UI->dirty = D_ALL;
+        }
+        if (!UI->popup) { UI->active = 0; UI->strips = 0; ((void (*)(void))(0xeef6 | 1))(); return; }
+        Q_TAIL = Q_HEAD;
+        if (BLIT_READY != 1) return;
+        if (after(UI->popup_until)) {                    /* hand the screen back: stock redraws the current GIF frame */
+            UI->popup = POP_NONE; UI->active = 0; UI->strips = 0;
+            ((void (*)(int))(0xfc86 | 1))(0x48);
+            return;
+        }
+        UI->active = 1; UI->page_prev = page;
+        if (UI->dirty) { UI->dirty = 0; render(0, 127); }
+        return;
+    }
+    UI->gif = 0;
+    int home = page == PG_CLOCK, menu = is_menu(page);
+    if (!(home || menu) || DISP_BLOCK == 5) {
+        UI->active = 0; UI->strips = 0;
+        ((void (*)(void))(0xeef6 | 1))();
+        return;
+    }
+    Q_TAIL = Q_HEAD;                                     /* these pages are ours: drop stock draw messages */
+    if (BLIT_READY != 1) return;                         /* a stock DMA blit is still running */
+    if (!UI->active || page != UI->page_prev) {
+        UI->active = 1; UI->dirty = D_ALL; UI->popup = POP_NONE; UI->page_prev = page;
+        UI->mode_prev = S[2]; UI->caps_prev = LOCKS & 2; UI->next_rtc = UI->ms; UI->menu_sig = menu_sig();
+    }
+    if (menu) {
+        uint32_t sg = menu_sig();
+        if (sg != UI->menu_sig) { UI->menu_sig = sg; UI->dirty = D_ALL; }
+        UI->mode_prev = S[2]; UI->caps_prev = LOCKS & 2;
+        if (UI->dirty) { UI->dirty = 0; render(0, 127); }
+        return;
+    }
+    if (after(UI->next_rtc)) {
+        uint32_t t0 = now_us();
+        read_rtc();
+        uint32_t d = now_us() - t0; if (d > UI->rtc_max) UI->rtc_max = d; UI->rtc_reads++;
+        /* the I2C read stalls the main loop: read again just after the next minute starts, not every 500 ms */
+        UI->next_rtc = UI->ms + (UI->rtc_ok && UI->sec < 60 ? (uint32_t)(60 - UI->sec) * 1000u + 150u : 1000u);
+        if (UI->min != UI->min_prev) { UI->min_prev = UI->min; UI->dirty |= D_CLOCK; }
+    }
+    if (S[2] != UI->mode_prev) {
+        UI->mode_prev = S[2];
+        UI->popup = POP_MODE; UI->popup_until = UI->ms + 1600; UI->dirty = D_ALL;
+    }
+    if ((LOCKS & 2) != UI->caps_prev) {
+        UI->caps_prev = LOCKS & 2;
+        UI->popup = POP_CAPS; UI->popup_until = UI->ms + 1300; UI->dirty = D_ALL;
+    }
+    if (UI->popup && after(UI->popup_until)) { UI->popup = POP_NONE; UI->dirty = D_ALL; }
+    uint8_t st = (uint8_t)(OS * 16 + CONN * 4 + BT_CH), bat = BAT_PCT;
+    if (st != UI->os_prev || bat != UI->bat_prev || CHARGING != UI->chg_prev || MENU8(6) != UI->day_prev) {
+        if (MENU8(6) != UI->day_prev) UI->dirty |= D_ALL;
+        UI->os_prev = st; UI->bat_prev = bat; UI->chg_prev = CHARGING; UI->day_prev = MENU8(6); UI->dirty |= D_STATUS;
+    }
+    uint8_t d = UI->dirty;
+    if (!d) return;
+    UI->dirty = 0;
+    if ((d & D_ALL) || UI->popup) { render(0, 127); return; }
+    if (d & D_STATUS) render(0, 19);
+    if (d & D_CLOCK) render(24, 87);
+}
+
+void fx_display(void)
+{
+    ui_init();
+    uint32_t t0 = now_us();
+    if (UI->t_loop && t0 - UI->t_loop > UI->loop_max) UI->loop_max = t0 - UI->t_loop;
+    UI->t_loop = t0;
+    display_body();
+    if (UI->active && UI->strips && BLIT_READY == 1 && DISP_BLOCK != 5) draw_strip();
+    uint32_t d = now_us() - t0;
+    if (d > UI->disp_max) UI->disp_max = d;
+}
+
+/* main loop: key matrix consumer (stock 0x390c: debounce + key events), called while a full scan is ready */
+void fx_scan(void)
+{
+    ui_init();
+    if (*(volatile uint8_t *)0x20000042) {
+        uint32_t t = now_us();
+        if (UI->t_scan) {
+            uint32_t g = t - UI->t_scan;
+            if (g > UI->scan_max) UI->scan_max = g;
+            if (g < 100000) {
+                UI->scan_sum += g;
+                if (++UI->scan_n >= 512) { UI->scan_avg = (uint16_t)(UI->scan_sum / UI->scan_n); UI->scan_sum = 0; UI->scan_n = 0; }
+            }
+        }
+        UI->t_scan = t;
+    }
+    ((void (*)(void))(0x390c | 1))();
+}
+
+/* 04 EA: latency report; the maxima restart after each read */
+static void perf_report(volatile uint8_t *o)
+{
+    ui_init();
+    uint32_t v[9] = { UI->scan_avg, UI->scan_max, UI->loop_max, UI->disp_max, UI->strips_sent, UI->ms, SYST_RVR,
+                      UI->rtc_max, UI->rtc_reads };
+    o[0] = 'P'; o[1] = 'F'; o[2] = 1; o[3] = (uint8_t)db_thr(); o[4] = DB_RAW;
+    for (int i = 0; i < 9; i++) for (int b = 0; b < 4; b++) o[8 + i * 4 + b] = (uint8_t)(v[i] >> (8 * b));
+    UI->scan_max = UI->loop_max = UI->disp_max = UI->rtc_max = 0;
+}
+
+/* ---------- v19: debounce ----------
+   Stock 0x390c counts, per matrix column, the scan passes since the column last changed and accepts the new
+   state when the count reaches a threshold: 0x20000052 (saved at flash 0x9008) 1/2/3/4/5 -> 3/5/7/9/11, default 5.
+   0x398c now calls fx_dbthr; 0x80|t in that byte is our own threshold t (DB_MIN..DB_MAX), set from the Settings menu. */
+uint32_t fx_dbthr_c(void)
+{
+    uint8_t v = DB_RAW;
+    if (v & 0x80) { v &= 0x7f; return v < DB_MIN ? DB_MIN : v > DB_MAX ? DB_MAX : v; }
+    switch (v) { case 1: return 3; case 3: return 7; case 4: return 9; case 5: return 11; default: return 5; }
+}
+__attribute__((naked)) void fx_dbthr(void)          /* r1..r3 are live in the stock loop */
+{
+    __asm volatile("push {r1, r2, r3, lr}\n\tbl fx_dbthr_c\n\tpop {r1, r2, r3, pc}\n");
+}
+
+/* screen menu task wrapper (main loop 0x7d8): an 8th Settings row "Debounce" after Language */
+#define EV_RING ((volatile uint8_t *)0x200020a5)
+#define EV_RIGHT 8
+#define EV_LEFT 9
+#define EV_PRESS 12
+static void ev_pop(void)
+{
+    uint8_t t = MENU8(2) + 1;
+    MENU8(2) = t >= 50 ? 0 : t;
+    *(volatile uint16_t *)(0x200001f4 + 0x1a) = 0;      /* menu idle timer: the user is still here */
+}
+static void save_host_rgb(void)      /* keep the host colour over reboots; written once it is stable for 3 s */
+{
+    uint8_t r = HOSTLED[1], g = HOSTLED[2], b = HOSTLED[3];
+    if (S[0] != 0xff || !(r | g | b) ||
+        (SAVED_RGB[0] == 0xC5 && SAVED_RGB[1] == r && SAVED_RGB[2] == g && SAVED_RGB[3] == b)) { UI->rgb_t = 0; return; }
+    if (!UI->rgb_t || UI->rgb_pend[1] != r || UI->rgb_pend[2] != g || UI->rgb_pend[3] != b) {
+        UI->rgb_pend[0] = 0xC5; UI->rgb_pend[1] = r; UI->rgb_pend[2] = g; UI->rgb_pend[3] = b;
+        UI->rgb_t = UI->ms | 1; return;
+    }
+    if (!after(UI->rgb_t + 3000)) return;
+    uint8_t buf[4] = { 0xC5, r, g, b };
+    ((void (*)(uint32_t, const uint8_t *, int, int))(0x1eda | 1))(0x9000, buf, 0x60, 4);
+    UI->rgb_t = 0;
+}
+void fx_menutask(void)
+{
+    ui_init();
+    save_host_rgb();
+    int pending = MENU8(1) != MENU8(2);
+    int ev = pending ? EV_RING[MENU8(2)] : -1;
+    if (PAGE != PG_CONFIG) UI->dbm = 0;
+    if (pending && PAGE == PG_CONFIG) {
+        if (UI->dbm == 2) {                              /* editing: the knob changes the threshold, press saves */
+            if (ev == EV_RIGHT || ev == EV_LEFT) {
+                int v = UI->dbv + (ev == EV_RIGHT ? 1 : -1);
+                if (v >= DB_MIN && v <= DB_MAX) { UI->dbv = (uint8_t)v; DB_RAW = (uint8_t)(0x80 | v); }   /* live */
+                ev_pop(); return;
+            }
+            if (ev == EV_PRESS) {
+                uint8_t b = (uint8_t)(0x80 | UI->dbv);
+                if (*(volatile uint8_t *)0x9008 != b)
+                    ((void (*)(uint32_t, const uint8_t *, int, int))(0x1eda | 1))(0x9000, &b, 8, 1);   /* stock page write */
+                DB_RAW = b; UI->dbm = 1; ev_pop(); return;
+            }
+            UI->dbm = 1;
+        } else if (UI->dbm == 1) {                       /* Debounce row selected */
+            if (ev == EV_LEFT) { UI->dbm = 0; ev_pop(); return; }
+            if (ev == EV_PRESS) { UI->dbm = 2; UI->dbv = (uint8_t)db_thr(); ev_pop(); return; }
+            UI->dbm = 0;                                 /* right: stock goes on from Language to the home page */
+        } else if (MENU8(7) == 7 && ev == EV_RIGHT) {
+            UI->dbm = 1; ev_pop(); return;
+        }
+    }
+    int from_home_left = pending && PAGE == 0x0c && ev == EV_LEFT;
+    ((void (*)(void))(0x107d6 | 1))();
+    if (from_home_left && PAGE == PG_CONFIG && MENU8(7) == 7) UI->dbm = 1;   /* coming back lands on the last row */
+}
