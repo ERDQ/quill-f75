@@ -164,6 +164,10 @@ for n in range(200):
         seen = max(seen, mu.mem_read(SCAN_BUF, 15)[3]); w8(SCAN_FLAG, 0)
 check(counts['ram'] > 1000, 'ticks ran the lean code (%d RAM instructions)' % counts['ram'])
 check(seen != 0, 'key seen through the 16 kHz mode')
+check(r32(LN + 212) == 0 and r32(0x40062000) & 0xffff == 0x31, 'v106c: no LPCTRL write in steady ticks (%d writes, LPCTRL %#x)' % (r32(LN + 212), r32(0x40062000)))
+w32(0x40062000, 0x5AFA0039)                              # as if stock 0x1361e turned the accelerator back on
+state['cyc'] += 48 * 62; w32(T3 + 0xA8, 1); call(syms['fx_ledirq']); w8(SCAN_FLAG, 0)
+check(r32(0x40062000) == 0x5AFA0031 and r32(LN + 212) >= 1, 'v106c: an accelerator turned on meanwhile is turned off again (%#x, %d writes)' % (r32(0x40062000), r32(LN + 212)))
 mr = r32(T3 + 0x20) & 0xffff
 check(mr == 113, 'timer MR0 = 113 (wait 57 us): %d' % mr)
 o = d2(0)

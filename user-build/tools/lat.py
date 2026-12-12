@@ -53,5 +53,6 @@ if o[6] >= 2:
     res = {0: 'not tried', 1: 'ok', 2: 'code too big', 3: 'build has a call in it', 4: 'RAM copy differs', 5: 'SysTick not 2 kHz'}
     print('lean: %s (copy: %s) | lean ticks ran: %s | handed back to the old path: %s'
           % ('armed' if o[52] else 'off', res.get(o[53], o[53]), 'yes' if o[54] else 'no', 'yes' if o[55] else 'no'))
+    print('LPCTRL writes by the lean tick since armed: %d%s (v106c; 0 = flash setting never changed)' % (o[7], '+' if o[7] == 255 else ''))
 elif on & 16 or 'lean' in args:
     print('lean: this firmware has no v105 lean (flash v105 first)')
