@@ -51,7 +51,7 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 
 | Klasör | İçerik |
 |---|---|
-| `firmware/quill-f75-v76.qpatch` | Quill v76 yaması: yalnızca bizim baytlarımız, AULA kodu içermez |
+| `firmware/quill-f75-v77.qpatch` | Quill v77 yaması: yalnızca bizim baytlarımız, AULA kodu içermez |
 | `firmware/src/` | Firmware kaynakları, `make_image.py`, font üreticisi `mkfont.py` |
 | `installer/quill_install.py` | Kurulum betiği (stock klavyeler için) |
 | `installer/fwpatch.py` | Stock'u güncelleyiciden çıkarır, yamayı uygular |
@@ -82,7 +82,7 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    ```
 
    Stock imaj `firmware/stock-v1.10.bin` olarak saklanır. Quill imajı her seferinde bu dosya ve
-   `firmware/quill-f75-v76.qpatch` yamasından üretilip doğrulanır.
+   `firmware/quill-f75-v77.qpatch` yamasından üretilip doğrulanır.
 
 1. Klavyenin bağlantı switch'ini **kablo** konumuna alın ve klavyeyi USB kabloyla bağlayın.
 2. Firmware'i yükleyin:
@@ -136,7 +136,7 @@ python3 make_image.py --out ../quill-f75-custom.bin
 ```
 
 `make_image.py` yalnızca `firmware/stock-v1.10.bin` dosyasını okur (önce 0. adım) ve yeni bir dosya yazar.
-Hiçbir cihaza dokunmaz. Aynı kaynaklar v76 yamasının ürettiği imajı birebir üretir. Fontu yeniden üretmek için
+Hiçbir cihaza dokunmaz. Aynı kaynaklar v77 yamasının ürettiği imajı birebir üretir (v77 arm-none-eabi-gcc 13.2.1 ile derlendi; başka bir sürüm farklı bayt üretebilir). Fontu yeniden üretmek için
 `python3 mkfont.py ui_font.h` (Pillow ve Inter fontu gerekir).
 
 Yeni bir yama dosyası: `python3 installer/fwpatch.py make firmware/stock-v1.10.bin YENİ.bin firmware/YENİ.qpatch`
