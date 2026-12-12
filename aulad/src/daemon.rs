@@ -89,17 +89,21 @@ impl Worker {
 
     fn request(&mut self, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let mut ans = match self.device() {
-            None if flashing() => json!({"connected": false, "flashing": true}),
-            None if dongle::present() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
-            None => json!({"connected": false}),
-            Some(w) => match ops::run(w, req) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.dev = None;
-                    json!({"connected": false, "error": e.to_string()})
-                }
-            },
+        let mut ans = if let Some(v) = ops::run_local(req) {
+            v
+        } else {
+            match self.device() {
+                None if flashing() => json!({"connected": false, "flashing": true}),
+                None if dongle::present() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
+                None => json!({"connected": false}),
+                Some(w) => match ops::run(w, req) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.dev = None;
+                        json!({"connected": false, "error": e.to_string()})
+                    }
+                },
+            }
         };
         if let Some(o) = ans.as_object_mut() {
             o.insert("reply".into(), id);

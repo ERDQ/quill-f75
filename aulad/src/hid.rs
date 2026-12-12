@@ -23,13 +23,39 @@ pub fn runtime_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
 }
 
-/// tools/flash_guard.py is reprogramming the keyboard (a stale lock counts for 15 minutes at most).
+/// The flash tools' lock: while it is there (and younger than 15 minutes) nothing of ours touches the keyboard.
+/// On 2026-12-09 a status poll that came during flashing broke the ROM handshake.
+pub fn flash_lock() -> PathBuf {
+    runtime_dir().join("aula-flash.lock")
+}
+
+/// the keyboard is in the ROM bootloader (0c45:7140): only the flash / rescue tools may talk to it
+pub fn rom_mode() -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") else { return false };
+    rd.flatten().any(|e| {
+        let r = |f: &str| std::fs::read_to_string(e.path().join(f)).map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        r("idVendor") == "0c45" && r("idProduct") == "7140"
+    })
+}
+
+/// Firmware is being written or the keyboard sits in the ROM bootloader: stay away. tools/flash_guard.py holds the
+/// lock (a stale one counts for 15 minutes at most); the ROM device covers a flash tool that takes no lock.
 pub fn flashing() -> bool {
-    let p = runtime_dir().join("aula-flash.lock");
-    match std::fs::metadata(&p).and_then(|m| m.modified()) {
+    let locked = match std::fs::metadata(flash_lock()).and_then(|m| m.modified()) {
         Ok(t) => SystemTime::now().duration_since(t).map(|d| d.as_secs() < 900).unwrap_or(true),
         Err(_) => false,
-    }
+    };
+    locked || rom_mode()
+}
+
+/// The only commands aulad and quill ever send over the cable (byte 0 = 0x04, byte 1 = one of these):
+/// D0 clock, D1 Claude usage, D2 settings, DF CPU report, E2 host colour, E3 custom slots, E4 mode list / select,
+/// E5 music, E9 status, EC latency report. Stock commands, the firmware's debug and RAM commands and anything that
+/// could start a flash or the ROM bootloader are refused here, whoever asks.
+pub const ALLOWED: [u8; 10] = [0xD0, 0xD1, 0xD2, 0xDF, 0xE2, 0xE3, 0xE4, 0xE5, 0xE9, 0xEC];
+
+pub fn allowed(p: &[u8]) -> bool {
+    p.len() >= 2 && p[0] == 0x04 && ALLOWED.contains(&p[1])
 }
 
 /// hidraw node of the keyboard's vendor interface (3) when it is on the cable.
@@ -92,6 +118,12 @@ impl Wired {
     }
 
     pub fn set(&self, payload: &[u8]) -> io::Result<()> {
+        if !allowed(payload) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("command {:02x?} is not allowed", &payload[..payload.len().min(2)])));
+        }
+        if flashing() {
+            return Err(io::Error::other("firmware is being flashed"));
+        }
         let mut buf = [0u8; 65];
         let n = payload.len().min(64);
         buf[1..1 + n].copy_from_slice(&payload[..n]);
@@ -126,6 +158,22 @@ impl Wired {
             sleep(Duration::from_millis(5));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_quill_commands() {
+        for c in super::ALLOWED {
+            assert!(super::allowed(&[0x04, c]));
+        }
+        // stock / debug / bootloader paths stay closed
+        for c in [0x00u8, 0x01, 0x18, 0xDE, 0xE7, 0xE8, 0xEB, 0xEE, 0xA0, 0xFF] {
+            assert!(!super::allowed(&[0x04, c]), "{c:02x}");
+        }
+        assert!(!super::allowed(&[0x05, 0xE9]));
+        assert!(!super::allowed(&[0x04]));
     }
 }
 

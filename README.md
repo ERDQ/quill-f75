@@ -45,7 +45,17 @@ unusable. The authors and distributors accept no responsibility of any kind for 
 kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve değiştirir, gecikmeyi ölçer.
 `$XDG_RUNTIME_DIR/aulad.sock` üzerinden JSON satırları kabul eder.
 
-**gui/quill_gui.py**: Quickshell kullanmayanlar için aulad ayar penceresi.
+**quill (ayar penceresi, Rust)**: Quickshell'e bağlı olmayan, kendi arayüzü olan ayar programı. Durum (bağlantı, pil,
+mod, renk, tarama hızı), ışık modları ve renk, 16 özel mod yuvasının düzenleyicisi, klavye ayarları (debounce, SOCD,
+rapid trigger, 4/8/12 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
+üzerinden, çalışmıyorsa klavyeyle doğrudan konuşur. Türkçe ve İngilizce.
+
+**gui/quill_gui.py**: eski, basit Tk penceresi (quill'in yerine hâlâ kullanılabilir).
+
+**Güvenlik**: aulad ve quill klavyeye yalnızca Quill'in ayar komutlarını gönderir (`04 D0 D1 D2 DF E2 E3 E4 E5 E9 EC`).
+Stock komutları, firmware'in hata ayıklama / RAM komutları ve flash ya da ROM önyükleyicisine götürebilecek her şey
+`aulad/src/hid.rs` içinde reddedilir. `$XDG_RUNTIME_DIR/aula-flash.lock` varken (15 dakikaya kadar) ya da klavye ROM
+modunda (`0c45:7140`) göründüğü sürece hiçbir şey gönderilmez.
 
 ## Klasörler
 
@@ -56,7 +66,8 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 | `installer/quill_install.py` | Kurulum betiği (stock klavyeler için) |
 | `installer/fwpatch.py` | Stock'u güncelleyiciden çıkarır, yamayı uygular |
 | `aulad/` | Servis kaynakları (Rust) |
-| `gui/quill_gui.py` | Ayar penceresi (Tk) |
+| `quill/` | Ayar penceresi (Rust, egui) |
+| `gui/quill_gui.py` | Eski ayar penceresi (Tk) |
 | `extras/` | Müzik köprüsü (MPRIS), Claude Code durum satırı betiği |
 | `kmod/` | İsteğe bağlı: 2/4/8 kHz USB sorgu modülü (Linux çekirdek modülü, GPL-2.0) |
 | `udev/`, `systemd/` | Erişim kuralı, servis dosyası |
@@ -115,11 +126,22 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    systemctl --user enable --now aulad
    ```
 
-5. Ayar penceresi (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`):
+5. Ayar penceresi (Rust gerekir):
 
    ```
-   python3 gui/quill_gui.py
+   cd quill && cargo build --release
+   install -Dm755 target/release/quill ~/.local/bin/quill
+   install -Dm644 ../extras/quill-f75.desktop ~/.local/share/applications/quill-f75.desktop
+   quill
    ```
+
+   `quill --page keyboard` gibi bir komutla doğrudan bir sekmede açılır
+   (`status`, `lighting`, `custom`, `keyboard`, `performance`, `app`). Eski Tk penceresi: `python3 gui/quill_gui.py`
+   (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`).
+
+   Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Pencerede "Takınca bu hızı
+   aulad yeniden uygulasın" kutusu açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz)
+   yeniden ayarlar; flash kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
 
 6. İsteğe bağlı:
    - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`

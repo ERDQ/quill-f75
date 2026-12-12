@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 # AULA's stock firmware and every image built from it stay out of the repository (see README)
 firmware/*.bin
+quill/target/

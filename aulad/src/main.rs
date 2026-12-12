@@ -8,19 +8,16 @@
 //!   aulad select ID                    switch mode (ids as listed by `aulad modes`)
 //!   aulad modes [--lang tr|en]         mode list + custom slots (restores saved slots after a flash)
 //!   aulad custom-get N | custom-set N JSON | custom-delete N | custom-restore
-//!   aulad raw '{"cmd": ...}'          any request as JSON
+//!   aulad cpu [--reset]                LED / key scan interrupt load (04 DF)
+//!   aulad clock                        set the keyboard clock now
+//!   aulad prefs [JSON]                 host preferences (scan_on_plug: "8k" | "12k" | null, language)
+//!   aulad info                         flashing / ROM / cable / receiver, without touching the keyboard
+//!   aulad raw '{"cmd": ...}'          any request as JSON (still only the commands above reach the keyboard)
 //!
 //! Client commands go through the daemon when it runs, otherwise they open the keyboard themselves.
 //! Without the cable, color / select / battery go over the 2.4G receiver (no live state there).
 
-mod daemon;
-mod dongle;
-mod extras;
-mod hid;
-mod link;
-mod music;
-mod ops;
-mod proto;
+use aulad::{daemon, music};
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -30,7 +27,7 @@ use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!("usage: aulad daemon [--interval SEC] | status | battery | settings [JSON] | watch | color RRGGBB|own | select ID | modes [--lang tr|en]\n       \
-               | custom-get N | custom-set N JSON | custom-delete N | custom-restore | raw JSON");
+               | custom-get N | custom-set N JSON | custom-delete N | custom-restore | cpu [--reset] | clock | prefs [JSON] | info | raw JSON");
     ExitCode::from(2)
 }
 
@@ -57,6 +54,13 @@ fn request(args: &[String]) -> Option<Value> {
         "custom-set" => json!({"cmd": "custom_set", "slot": num(1)?, "data": serde_json::from_str::<Value>(a(2)?).ok()?}),
         "custom-delete" => json!({"cmd": "custom_delete", "slot": num(1)?}),
         "custom-restore" => json!({"cmd": "custom_restore"}),
+        "cpu" => json!({"cmd": "cpu", "reset": a(1) == Some("--reset")}),
+        "clock" => json!({"cmd": "clock"}),
+        "info" => json!({"cmd": "info"}),
+        "prefs" => match args.get(1) {
+            None => json!({"cmd": "prefs"}),
+            Some(s) => json!({"cmd": "prefs", "set": serde_json::from_str::<Value>(s).ok()?}),
+        },
         "raw" => serde_json::from_str(a(1)?).ok()?,
         _ => return None,
     })
@@ -74,15 +78,7 @@ fn print(mut v: Value) {
     println!("{v}");
 }
 
-/// without a daemon: run the request in this process
-fn direct(req: &Value) -> Value {
-    match hid::Wired::open() {
-        Ok(w) => ops::run(&w, req).unwrap_or_else(|e| json!({"connected": false, "error": e.to_string()})),
-        Err(_) if hid::flashing() => json!({"connected": false, "flashing": true}),
-        Err(_) if dongle::present() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
-        Err(_) => json!({"connected": false}),
-    }
-}
+use aulad::client::direct;
 
 fn watch_direct(interval: Duration) {
     let mut last = String::new();
@@ -152,18 +148,10 @@ fn main() -> ExitCode {
         _ => {}
     }
     let Some(req) = request(&args) else { return usage() };
-    let ans = match UnixStream::connect(daemon::socket_path()) {
-        Ok(mut s) => {
-            let mut line = req.to_string();
-            line.push('\n');
-            let mut r = String::new();
-            match s.write_all(line.as_bytes()).and_then(|_| BufReader::new(&s).read_line(&mut r)) {
-                Ok(n) if n > 0 => serde_json::from_str(&r).unwrap_or_else(|_| json!({"ok": false, "error": "bad reply"})),
-                _ => direct(&req),
-            }
-        }
-        Err(_) => direct(&req),
-    };
+    let mut ans = aulad::client::request(&req);
+    if let Some(o) = ans.as_object_mut() {
+        o.remove("via");
+    }
     let code = ok_code(&ans);
     print(ans);
     code

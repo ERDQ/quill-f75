@@ -69,6 +69,27 @@ fn all_custom(w: &Wired) -> io::Result<Map<String, Value>> {
     Ok(m)
 }
 
+/// commands that need no keyboard: answered before any device is opened (daemon and direct alike)
+pub fn run_local(req: &Value) -> Option<Value> {
+    match req.get("cmd").and_then(|v| v.as_str())? {
+        "prefs" => Some(crate::prefs::cmd(req)),
+        "info" => Some(info()),
+        _ => None,
+    }
+}
+
+/// what is there right now, without touching the keyboard
+pub fn info() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "flashing": crate::hid::flashing(),
+        "flash_lock": crate::hid::flash_lock().exists(),
+        "rom_mode": crate::hid::rom_mode(),
+        "cable": crate::hid::wired_node().is_some(),
+        "dongle": crate::dongle::present(),
+    })
+}
+
 /// run one command; `None` = unknown command
 pub fn run(w: &Wired, req: &Value) -> io::Result<Value> {
     let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
@@ -137,6 +158,19 @@ pub fn run(w: &Wired, req: &Value) -> io::Result<Value> {
             ms
         }
         "settings" => proto::settings(w, req.get("set"))?,
+        "cpu" => {
+            let reset = req.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            match proto::cpu(w, reset)? {
+                Some(mut v) => { v["ok"] = json!(true); v }
+                None => err("no CPU report (firmware older than v55)"),
+            }
+        }
+        "clock" => {
+            let mut l = crate::link::Link::Cable(w);
+            let r = l.cmd(&crate::extras::clock_packet(), b"HX")?;
+            l.park()?;
+            json!({"ok": r.is_some_and(|r| r[11] == 1)})
+        }
         "custom_get" => match slot_of(req) {
             Ok(s) => custom_decode(proto::custom_read(w, s)?.as_ref()),
             Err(e) => e,
@@ -266,6 +300,10 @@ pub fn run_dongle(req: &Value) -> io::Result<Value> {
             dongle_led(&st, false)?;
             state_update(|o| { o.insert("mode".into(), json!(id)); });
             json!({"ok": true, "id": id, "dongle": true})
+        }
+        "clock" => {
+            let mut t = crate::dongle::Tunnel::open()?;
+            json!({"ok": t.send(&crate::extras::clock_packet())?, "dongle": true})
         }
         _ => json!({"connected": false, "dongle": true, "error": format!("{cmd:?} needs the cable")}),
     })

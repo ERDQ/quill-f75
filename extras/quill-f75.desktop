@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Quill F75
+Comment=AULA F75 Max (Quill firmware) settings
+Exec=quill
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=quill-f75
