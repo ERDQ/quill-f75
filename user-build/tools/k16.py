@@ -24,7 +24,12 @@ def tx(cmd, b4=0, b5=0, b6=0, tag=None):
         end = time.monotonic() + 0.6
         while time.monotonic() < end:
             r = bytes(w.get())
-            if r[1] == cmd and (tag is None or r[8:10] == tag): return r[8:]
+            if r[1] == cmd and (tag is None or r[8:10] == tag):
+                # at 16 kHz the keyboard may still be writing its reply when we read it: take it only once
+                # two reads 20 ms apart agree
+                time.sleep(0.02); r2 = bytes(w.get())
+                if r2 == r: return r[8:]
+                continue
             time.sleep(0.005)
     raise SystemExit('no reply to 04 %02X: replug the keyboard (it starts at 4 kHz)' % cmd)
 
