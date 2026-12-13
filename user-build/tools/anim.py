@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""v108: page slides on the screen (04 DE E5). Settings are saved in flash (byte 0x906c), the rest is RAM only.
+usage:  python3 tools/anim.py              read the state and counters
+        python3 tools/anim.py on | off     slides on / off (also: Settings > Geçiş efekti)
+        python3 tools/anim.py flip         swap the slide direction (if pages come in from the wrong side or look torn)
+        python3 tools/anim.py speed N      0 normal (260 ms), 1 fast (170 ms), 2 slow (420 ms), 3 very slow (1.6 s)
+        python3 tools/anim.py demo up|down slide the current page in again, slowly (1.6 s), to look at it
+        python3 tools/anim.py 8bit on|off  send pixels byte by byte again (as before v108) / 16 bits at a time
+        python3 tools/anim.py reset        zero the counters"""
+import os, struct, sys, time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+ld = SourceFileLoader("aula_rgb", os.path.expanduser("~/.local/bin/aula-rgb"))
+A = module_from_spec(spec_from_loader("aula_rgb", ld)); ld.exec_module(A)
+node = A.wired_node()
+if not node:
+    raise SystemExit('no wired F75 found (aula-rgb wired_node() = None): run  python3 tools/f75diag.py  and send its output')
+w = A.Wired(node)
+
+
+def tx(ctl=0, arg=0):
+    for _ in range(400):
+        w.set([4, 0xDE, 0, 0, 0xE5, ctl, arg] + [0] * 57); r = bytes(w.get())
+        if r[1] == 0xDE and r[8:10] == b'AN': return r[8:]
+        time.sleep(0.02)
+    raise SystemExit('no reply (firmware without v108 anim?)')
+
+
+def cfg(o): return o[3] & 1, (o[3] >> 1) & 1, (o[3] >> 2) & 3
+
+
+args = sys.argv[1:]
+o = tx()
+on, flip, speed = cfg(o)
+if args:
+    a = args[0]
+    if a in ('on', 'off', 'flip', 'speed'):
+        if a == 'on': on = 1
+        elif a == 'off': on = 0
+        elif a == 'flip': flip ^= 1
+        else:
+            if len(args) != 2 or args[1] not in '0123' or len(args[1]) != 1: raise SystemExit(__doc__)
+            speed = int(args[1])
+        tx(1, (0 if on else 1) | flip << 1 | speed << 2)
+        time.sleep(0.3)                              # saved by the main loop
+    elif a == 'demo' and len(args) == 2 and args[1] in ('up', 'down'):
+        tx(2, 1 if args[1] == 'up' else 2)
+    elif a == '8bit' and len(args) == 2 and args[1] in ('on', 'off'):
+        tx(3, 1 if args[1] == 'on' else 0)
+    elif a == 'reset':
+        tx(4)
+    else:
+        raise SystemExit(__doc__)
+    o = tx()
+on, flip, speed = cfg(o)
+n_anim, n_abort, frames, slices, max_slice, work, dur, fail16, lag, t16, page, flush = struct.unpack_from('<12I', o, 8)
+print('slides: %s | direction %s | speed %d (%s) | saved in flash: %s'
+      % ('on' if on else 'off', 'flipped' if flip else 'normal', speed, ('260 ms', '170 ms', '420 ms', '1.6 s')[speed],
+         'yes' if o[3] & 0x80 else 'no (defaults)'))
+print('16-bit pixels: %s%s' % ({0: 'not tested yet', 1: 'ok', 2: 'self-test failed, byte path used'}.get(o[4], o[4]),
+                               ' (turned off: 8bit on)' if o[5] else ''))
+if o[4] == 2: print('  self-test read back %04x %04x (want a55a 0ff0)' % (t16 & 0xffff, t16 >> 16))
+print('slides %d, cut short %d, frames %d, last: %d ms long, %d ms of drawing, longest step %.1f ms, held back %d lines'
+      % (n_anim, n_abort, frames, dur // 1000, work // 1000, max_slice / 1000, lag))
+print('last plain page draw: %.1f ms (%.1f ms sending)' % (page / 1000, flush / 1000))
