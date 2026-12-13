@@ -16,11 +16,17 @@ op = 0xAC if '--clear' in sys.argv[1:] else 0xAB
 pk = [4, 0xDE, 0, 0, op, 0, 0] + [0] * 57
 o = None
 for _ in range(3):
+    # The reply buffer may still hold an older 04 DE reply (k16.py, aulad), which this used to take for the record
+    # and print "no crash record". So first fill it with a harmless 04 E8 memory read, then any 04 DE reply is ours.
+    w.set([4, 0xE8, 0, 0, 0x40, 0x7f, 0, 0x20] + [0] * 56); time.sleep(0.03); w.get()
     w.set(pk)
     end = time.monotonic() + 0.6
     while time.monotonic() < end:
         r = bytes(w.get())
-        if r[1] == 0xDE: o = r[8:]; break
+        if r[1] == 0xDE:
+            time.sleep(0.02)                          # at 16 kHz the reply may still be being written: two reads must agree
+            if bytes(w.get()) == r: o = r[8:]; break
+            continue
         time.sleep(0.005)
     if o: break
 if not o: raise SystemExit('no reply to 04 DE %02X: replug and try again' % op)
