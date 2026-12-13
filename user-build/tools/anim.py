@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """v108: page slides on the screen (04 DE E5). Settings are saved in flash (byte 0x906c), the rest is RAM only.
 usage:  python3 tools/anim.py              read the state and counters
-        python3 tools/anim.py on | off     slides on / off (also: Settings > Geçiş efekti: Yana / Dikey / Kapalı)
+        python3 tools/anim.py on | off     slides on / off (also: Settings > Geçiş efekti: Yana / Dikey / Kapalı);
+                                           "on" also lifts the stop that a reset during a slide sets (v108b)
         python3 tools/anim.py side | updown  slide sideways (default) or up / down (the panel's own scroll)
         python3 tools/anim.py flip         up / down only: swap the scroll direction (if pages come in from the wrong side
                                            or look torn)
         python3 tools/anim.py speed N      0 normal (260 ms), 1 fast (170 ms), 2 slow (420 ms), 3 very slow (1.6 s)
         python3 tools/anim.py demo up|down slide the current page in again, slowly (1.6 s), to look at it
-        python3 tools/anim.py 8bit on|off  send pixels byte by byte again (as before v108) / 16 bits at a time
+        python3 tools/anim.py 8bit on|off  send pixels byte by byte (default since v108b) / try 16 bits at a time
         python3 tools/anim.py reset        zero the counters"""
 import os, struct, sys, time
 from importlib.machinery import SourceFileLoader
@@ -58,6 +59,11 @@ if args:
     o = tx()
 on, flip, speed, vert = cfg(o)
 n_anim, n_abort, frames, slices, max_slice, work, dur, fail16, lag, t16, page, flush = struct.unpack_from('<12I', o, 8)
+ver = o[2]
+if ver >= 3:                                         # v108b: reset record, slow slides, sub step
+    at, mid = page, flush
+    n_slow, sub_at = (lag >> 16) & 0xff, lag >> 24; lag &= 0xffff
+    page, flush = (mid >> 16) * 100, None
 print('slides: %s | %s | scroll direction %s | speed %d (%s) | saved in flash: %s'
       % ('on' if on else 'off', 'up / down' if vert else 'sideways', 'flipped' if flip else 'normal', speed, ('260 ms', '170 ms', '420 ms', '1.6 s')[speed],
          'yes' if o[3] & 0x80 else 'no (defaults)'))
@@ -66,4 +72,12 @@ print('16-bit pixels: %s%s' % ({0: 'not tested yet', 1: 'ok', 2: 'self-test fail
 if o[4] == 2: print('  self-test read back %04x %04x (want a55a 0ff0)' % (t16 & 0xffff, t16 >> 16))
 print('slides %d, cut short %d, frames %d, last: %d ms long, %d ms of drawing, longest step %.1f ms, held back %d lines'
       % (n_anim, n_abort, frames, dur // 1000, work // 1000, max_slice / 1000, lag))
-print('last plain page draw: %.1f ms (%.1f ms sending)' % (page / 1000, flush / 1000))
+if flush is None:
+    print('last plain page draw: %.1f ms' % (page / 1000))
+    print('sideways slides given up (a frame took over 60 ms): %d' % n_slow)
+    if mid & 0xff:
+        print('RESETS DURING A SLIDE: %d (last: stage %#x, step %d, sideways %d, 16-bit %d, slide running %d)%s'
+              % (mid & 0xff, at & 0xff, sub_at, (at >> 8) & 0xff, (at >> 16) & 0xff, at >> 24,
+                 ' -> slides stopped until: anim.py on' if (mid >> 8) & 1 else ''))
+else:
+    print('last plain page draw: %.1f ms (%.1f ms sending)' % (page / 1000, flush / 1000))

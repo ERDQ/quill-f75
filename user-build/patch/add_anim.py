@@ -56,6 +56,9 @@ def main():
     an_after_body();                                     /* v108 anim */
     if (AN->on && UI->active && BLIT_READY == 1 && DISP_BLOCK != 5) an_run();
     else if (UI->active && UI->strips && BLIT_READY == 1 && DISP_BLOCK != 5) {""")
+    # 4b. every boot: note a reset that came during a slide (v108b)
+    rep('                            LN->go = 0;     /* v105 lean */\n',
+        '                            LN->go = 0;     /* v105 lean */\n                            an_boot();      /* v108b anim */\n')
     # 5. 04 DE E5
     rep("    if (pk[4] == 0xD5) { lt_cmd(pk); return; }           /* v104 lat */\n",
         "    if (pk[4] == 0xD5) { lt_cmd(pk); return; }           /* v104 lat */\n"
@@ -98,7 +101,7 @@ def main():
     open('anim.c', 'w').write(ANIM)
     open('ui.c.pre_anim', 'w').write(src)
     open('ui.c', 'w').write(s)
-    print('v108 anim applied: page slides + 16-bit LCD output; Settings > Geçiş efekti; tools/anim.py')
+    print('v108b anim applied: page slides (16-bit LCD output optional); Settings > Geçiş efekti; tools/anim.py')
 
 
 ANIM = r'''/* ---------- v108: smooth page changes on the screen (written by add_anim.py) ----------
@@ -108,25 +111,33 @@ ANIM = r'''/* ---------- v108: smooth page changes on the screen (written by add
    strip by strip into memory rows that are out of sight at that moment, and the scroll never shows a strip before it
    is drawn. The 34 hidden lines are a background-coloured gap between the two pages. A slide always moves 162
    lines, so it ends with the scroll back at 0: the stock code (GIF, stock screens) never sees a shifted screen.
-   Also: page pixels go out as 16-bit SPI frames (one FIFO write a pixel, about twice as fast as the byte loop),
-   after a loopback self-test at the first draw; if the test fails the old byte path stays.
+   Optional (anim.py 8bit off): page pixels go out as 16-bit SPI frames, after a loopback self-test at the first draw;
+   if the test fails the old byte path stays. v108b: off by default, since v108 hung on the keyboard at the first page
+   change and the 16-bit path is the part the emulator cannot vouch for. A reset during a slide stops slides (RAM
+   flag) until "anim.py on"; where it happened is kept for anim.py.
    Main loop only, nothing in the key-scan interrupt. Not at 12/16 kHz scan (drawn as before there). */
 #define AN ((an_t *)0x20004500)                       /* 0x20004500..0x200045ff: free (BAT 0x20004600, LN 0x20004700) */
-#define AN_MAGIC 0x414E3039u
+#define AN_MAGIC 0x414E3130u
 #define SAVED_ANIM (*(const volatile uint8_t *)0x906c)  /* 0xA0 | off | flip << 1 | speed << 2, else defaults */
 #define SPI0_CTRL0 (*(volatile uint32_t *)0x4001c000)
 #define AN_LINES 162
+#define AN_BUDGET 60000u                              /* us: longest a sideways frame may hold the main loop */
 #define AN_EV_RIGHT 8                                 /* EV_RIGHT / EV_LEFT (defined further down in ui.c) */
 #define AN_EV_LEFT 9
 static int hs_active(void); static void scan_now(void);
 typedef struct {
     uint32_t magic;
     uint8_t on, dir, sid_prev, ok16;                  /* dir 1: content moves up, 2: down. ok16 0 untested 1 ok 2 no */
-    uint8_t gap, demo, no16, sid_cur, res, hz, pad[2];   /* hz: this slide is sideways (software) */
+    uint8_t gap, demo, no16, sid_cur, res, hz, stage, stop;   /* hz: sideways. stage: where our code is now (0 idle).
+                                                      stop: a reset came during a slide, no slides until "anim.py on" */
     int16_t k; uint16_t todo;                         /* k: lines moved (0..162); todo: strips of the new page to draw */
     uint32_t t0, dur;                                 /* us */
     uint32_t n_anim, n_abort, frames, slices, max_slice, work, last_work, last_dur, fail16, lag;
     uint32_t t16[2];                                  /* self-test words read back */
+    uint32_t mid_resets;                              /* resets that came while a slide ran or our code was busy */
+    uint8_t stage_at_reset, hz_at_reset, ok16_at_reset, on_at_reset;
+    uint8_t sub, sub_at_reset, pad2[2];               /* sub: step inside a strip (LCD window, SPI) */
+    uint32_t n_slow, slow_until;                      /* sideways slides given up: a frame ran past AN_BUDGET */
 } an_t;
 _Static_assert(sizeof(an_t) <= 0x100, "an_t runs into BAT");
 #define SID_GIF  0x30
@@ -151,6 +162,18 @@ static void an_init(void)
     uint8_t *p = (uint8_t *)AN;
     for (unsigned i = 0; i < sizeof(an_t); i++) p[i] = 0;
     AN->magic = AN_MAGIC; AN->sid_prev = SID_NONE;
+    AN->no16 = 1;                                     /* v108b: byte path unless "anim.py 8bit off" (16-bit never ran on hardware) */
+}
+/* every boot (lt_boot): AN survives a reset that is not a power loss. A slide or our code still marked busy means the
+   reset came from there (watchdog, fault): keep where, and stop slides until they are turned on again */
+static void an_boot(void)
+{
+    if (AN->magic != AN_MAGIC) return;
+    if (AN->on || AN->stage) {
+        AN->mid_resets++; AN->stage_at_reset = AN->stage; AN->hz_at_reset = AN->hz; AN->ok16_at_reset = AN->ok16;
+        AN->on_at_reset = AN->on; AN->sub_at_reset = AN->sub; AN->stop = 1; AN->no16 = 1;
+    }
+    AN->on = 0; AN->stage = 0; AN->sub = 0; AN->ok16 = 0; AN->gap = 0; AN->demo = 0; AN->sid_prev = SID_NONE;
 }
 
 /* ---- LCD commands through the stock helpers (D/C on GPIO3.14, CS GPIO1.8 like lcd_set_window) ---- */
@@ -187,10 +210,10 @@ static int an_wait_idle(void) { for (int i = 0; i < 2000; i++) if (!(SPI0_SR & 0
 static void an_drain(void) { for (int i = 0; i < 16 && !(SPI0_SR & SPI_RXE); i++) (void)SPI0_DR; }
 static void an_test16(void)                            /* once, with the LCD not selected: loopback A55A / 0FF0 */
 {
-    if (AN->ok16 || BLIT_READY != 1) return;
-    AN->ok16 = 2;
+    if (AN->ok16 || AN->no16 || BLIT_READY != 1) return;
+    AN->ok16 = 2; AN->stage = 1;
     CS_PORT[0x24 / 4] = 0x100;
-    if (!an_wait_idle()) return;
+    if (!an_wait_idle()) { AN->stage = 0; return; }
     an_drain();
     uint32_t c0 = SPI0_CTRL0 & ~0xc0u;
     SPI0_CTRL0 = (c0 & ~0xf00u) | 0xf00u | 2u;          /* 16 bits, loopback */
@@ -202,13 +225,16 @@ static void an_test16(void)                            /* once, with the LCD not
     SPI0_CTRL0 = c0;                                     /* 8 bits, loopback off */
     AN->t16[0] = r[0]; AN->t16[1] = r[1];
     if (ok && n == 2 && r[0] == 0xA55A && r[1] == 0x0FF0 && ((SPI0_CTRL0 >> 8) & 15) == 7) AN->ok16 = 1;
+    AN->stage = 0;
 }
 static void spi_out(const uint16_t *p, int n)
 {
     if (AN->magic != AN_MAGIC || AN->ok16 != 1 || AN->no16) { spi_row(p, n); return; }
-    if (!an_wait_idle()) { spi_row(p, n); return; }
+    AN->sub = 6;
+    if (!an_wait_idle()) { AN->sub = 9; AN->ok16 = 2; AN->fail16++; spi_row(p, n); return; }   /* busy flag stuck: bytes for good */
     an_drain();
     uint32_t c0 = SPI0_CTRL0 & ~0xc0u;
+    AN->sub = 7;
     SPI0_CTRL0 = (c0 & ~0xf00u) | 0xf00u;               /* 16-bit frames: high byte first, as the LCD wants */
     int sent = 0, got = 0;
     uint32_t guard = (uint32_t)n * 200u;
@@ -218,8 +244,10 @@ static void spi_out(const uint16_t *p, int n)
         else if (sent < n && sent - got < 6 && !(s & SPI_TXF)) SPI0_DR = p[sent++];
         if (!--guard) break;
     }
-    an_wait_idle(); an_drain();
+    AN->sub = 8;
+    int idle = an_wait_idle(); an_drain();
     SPI0_CTRL0 = c0;
+    if (!idle) { AN->ok16 = 2; AN->fail16++; }         /* v108b: on the keyboard v108 waited out this timeout on every call */
     if (got < n) {                                       /* FIFO not as expected: back to bytes for good */
         AN->ok16 = 2; AN->fail16++;
         if (sent < n) spi_row(p + sent, n - sent);
@@ -277,7 +305,8 @@ static void an_after_body(void)
     if (AN->demo && full) {
         int d = AN->demo; AN->demo = 0; an_start(d, sid); AN->dur = 1600000u; AN->sid_prev = (uint8_t)sid; return;
     }
-    if (full && sid != AN->sid_prev && AN->sid_prev != SID_NONE && an_enabled() && !hs_active() && BLIT_READY == 1) {
+    if (full && sid != AN->sid_prev && AN->sid_prev != SID_NONE && an_enabled() && !AN->stop && !hs_active() && BLIT_READY == 1
+        && (an_vert() || !AN->slow_until || (int32_t)(UI->ms - AN->slow_until) >= 0)) {
         an_start(an_evdir(sid), sid);
     }
     AN->sid_prev = (uint8_t)sid;
@@ -342,12 +371,15 @@ static int an_hflush(int rows)                        /* called by flush_strip: 
     if (s <= 0) return 1;
     int x0 = AN->dir == 1 ? 128 - s : 0, src = AN->dir == 1 ? 0 : 128 - s;
     for (int y = 0; y < rows; y++) {
+        AN->sub = 2;
         ((void (*)(int, int, int, int))(0x6906 | 1))(x0, sy0 + y, x0 + s - 1, sy0 + y);
         CS_PORT[0x28 / 4] = 0x100;
-        for (int x = 0; x < s; x += 32) { spi_out(SBUF + y * 128 + src + x, s - x < 32 ? s - x : 32); scan_only(); }
+        for (int x = 0; x < s; x += 32) { AN->sub = 3; spi_out(SBUF + y * 128 + src + x, s - x < 32 ? s - x : 32); AN->sub = 4; scan_only(); }
         CS_PORT[0x24 / 4] = 0x100;
+        AN->sub = 5;
         scan_only();
     }
+    AN->sub = 0;
     return 1;
 }
 static void an_run_h(void)
@@ -358,8 +390,15 @@ static void an_run_h(void)
     if (tgt <= AN->k) tgt = AN->k + 1;                /* at least a column a frame */
     if (tgt > 128) tgt = 128;
     AN->k = (int16_t)tgt;
-    for (int i = 0; i < 16; i++) { UI->strips = (uint16_t)(1 << i); draw_strip(); scan_now(); }
-    UI->strips = 0; AN->frames++;
+    for (int i = 0; i < 16; i++) {
+        AN->stage = (uint8_t)(0x10 + i); UI->strips = (uint16_t)(1 << i); draw_strip(); AN->stage = 0x2f; scan_now();
+        if (i < 15 && now_us() - ts > AN_BUDGET) {   /* v108b: too slow here (fast key scan takes most of the CPU) */
+            AN->on = 0; AN->stage = 0; AN->n_slow++;   /* give up: the plain draw (60 ms steps) finishes the page */
+            AN->slow_until = UI->ms + 40000u;          /* and no sideways slides for 20 s */
+            UI->strips = 0xffff; AN->slices++; return;
+        }
+    }
+    AN->stage = 0; UI->strips = 0; AN->frames++;
     uint32_t d = now_us() - ts;
     AN->work += d; AN->slices++; if (d > AN->max_slice) AN->max_slice = d;
     if (AN->k >= 128) { AN->on = 0; AN->todo = 0; AN->last_work = AN->work; AN->last_dur = now_us() - AN->t0; }
@@ -369,6 +408,7 @@ static void an_run(void)
     if (BLIT_READY != 1) return;
     if (AN->hz) { an_run_h(); return; }
     uint32_t ts = now_us();
+    AN->stage = 0x30;
     if (!AN->gap) { an_gap(); an_scroll_def(); an_scroll(an_v(0)); AN->gap = 1; AN->t0 = now_us(); AN->work += AN->t0 - ts; }
     for (;;) {
         uint32_t t = now_us();
@@ -387,6 +427,7 @@ static void an_run(void)
         scan_now();
         if (now_us() - ts > 8000) break;
     }
+    AN->stage = 0;
     uint32_t d = now_us() - ts;
     AN->slices++; if (d > AN->max_slice) AN->max_slice = d;
 }
@@ -398,18 +439,20 @@ static void an_cmd(volatile uint8_t *pk)
 {
     an_init();
     int ctl = pk[5], arg = pk[6];
-    if (ctl == 1) { AN->res = (uint8_t)(0x80 | (arg & 31)); }
+    if (ctl == 1) { AN->res = (uint8_t)(0x80 | (arg & 31)); if (!(arg & 1)) AN->stop = 0; }
     if (ctl == 2 && (arg == 1 || arg == 2)) { AN->demo = (uint8_t)arg; UI->dirty = D_ALL; }
     if (ctl == 3) AN->no16 = arg ? 1 : 0;
     if (ctl == 4) { AN->n_anim = AN->n_abort = AN->frames = AN->slices = AN->max_slice = AN->lag = 0; }
     pk[4] = 0xE5; pk[5] = pk[6] = pk[7] = 0;            /* a re-run of this packet only reports */
     volatile uint8_t *o = pk + 8;
     for (int i = 0; i < 56; i++) o[i] = 0;
-    o[0] = 'A'; o[1] = 'N'; o[2] = 2;                    /* version */
+    o[0] = 'A'; o[1] = 'N'; o[2] = 3;                    /* version */
     o[3] = (uint8_t)(an_enabled() | an_flip() << 1 | an_speed() << 2 | an_vert() << 4 | (an_cfg_ok() ? 0x80 : 0));
     o[4] = AN->ok16; o[5] = AN->no16; o[6] = AN->on; o[7] = AN->sid_prev;
     uint32_t r[12] = { AN->n_anim, AN->n_abort, AN->frames, AN->slices, AN->max_slice, AN->last_work, AN->last_dur,
-                       AN->fail16, AN->lag, AN->t16[0] | AN->t16[1] << 16, DT->page, DT->flush };
+                       AN->fail16, (AN->lag & 0xffff) | (AN->n_slow > 255 ? 255u : AN->n_slow) << 16 | (uint32_t)AN->sub_at_reset << 24, AN->t16[0] | AN->t16[1] << 16,
+                       AN->stage_at_reset | (uint32_t)AN->hz_at_reset << 8 | (uint32_t)AN->ok16_at_reset << 16 | (uint32_t)AN->on_at_reset << 24,
+                       (AN->mid_resets & 0xff) | (uint32_t)AN->stop << 8 | (DT->page / 100 > 0xffff ? 0xffffu : DT->page / 100) << 16 };
     for (int i = 0; i < 12; i++) for (int b = 0; b < 4; b++) o[8 + i * 4 + b] = (uint8_t)(r[i] >> (8 * b));
 }
 static void an_service(void)                          /* main loop: a setting sent over USB is saved here */

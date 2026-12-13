@@ -83,7 +83,8 @@ def on_read(cpu, acc, addr, size, value, _):
         v = spi['rx'].pop(0) if spi['rx'] else 0
         cpu.mem_write(0x4001c01c, struct.pack('<I', v))
     elif addr == 0x4001c00c:
-        cpu.mem_write(0x4001c00c, struct.pack('<I', 1 | (4 if not spi['rx'] else 0) | (8 if len(spi['rx']) >= 8 else 0)))
+        busy = 0x10 if BUSY16 and ((ctrl0() >> 8) & 15) == 15 else 0   # what-if: BUSY never clears in 16-bit mode
+        cpu.mem_write(0x4001c00c, struct.pack('<I', 1 | busy | (4 if not spi['rx'] else 0) | (8 if len(spi['rx']) >= 8 else 0)))
 def on_code(cpu, addr, size, _):
     NI[0] += 1
     if NI[0] % 20000 == 0:                          # ~0.5 ms of a 48 MHz M0: one SysTick
@@ -92,6 +93,7 @@ def on_code(cpu, addr, size, _):
         if addr == 0x1eda: FLASHW.append(cpu.reg_read(UC_ARM_REG_R0))
         cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 FLASHW = []
+BUSY16 = os.environ.get('EMU_BUSY16') == '1'
 e.cpu.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=0x40000000, end=0x4007ffff)
 e.cpu.hook_add(UC_HOOK_MEM_READ, on_read, begin=0x4001c000, end=0x4001c040)
 e.cpu.hook_add(UC_HOOK_CODE, on_code)
@@ -188,14 +190,21 @@ for STYLE, cfg in (('sideways', 0xff), ('up-down', 0xb0)):
     for _ in range(40): disp()
     if frames: FAIL.append('slide on the first draw')
     ms(ms() + 3000)
+    w0, l0 = spi['words16'], spi['loop']
     check(STYLE + ' ' + 'home -> settings', 2, lambda: ev(9))
-    print('16-bit self-test %d (1 = ok), loopback words %d' % (an(7), spi['loop']))
-    if an(7) != 1: FAIL.append('16-bit self-test did not pass in the model')
+    if os.environ.get('EMU_QUICK'):
+        e.cpu.mem_write(AN + 10, b'\x00'); n = check(STYLE + ' ' + 'settings -> effect (16-bit)', 1, lambda: go(3, 12))
+        print('frames (k, emu ms):', [(f[0][1], round(f[2] / 40000, 1)) for f in frames]); break
+    if STYLE == 'sideways':                         # v108b: byte path and no loopback test unless asked for
+        if an(7) != 0 or spi['words16'] != w0 or spi['loop'] != l0: FAIL.append('16-bit path or self-test ran by default')
+        e.cpu.mem_write(AN + 10, b'\x00')             # anim.py 8bit off: try 16-bit from the next page change
     del frames[:]
     for _ in range(3): ev(9)
     idle()
     if frames: FAIL.append('moving between rows slid')
     n = check(STYLE + ' ' + 'settings -> effect', 1, lambda: go(3, 12))
+    print('16-bit self-test %d (1 = ok), loopback words %d' % (an(7), spi['loop']))
+    if an(7) != 1: FAIL.append('16-bit self-test did not pass in the model')
     if redraw() != n: FAIL.append('effect: picture after the slide differs from a plain redraw')
     del frames[:]; e.cpu.mem_write(ST, struct.pack('<H', 0x0003)); idle()
     if frames: FAIL.append('a partial redraw on the same page slid')
@@ -204,9 +213,17 @@ for STYLE, cfg in (('sideways', 0xff), ('up-down', 0xb0)):
     check(STYLE + ' ' + 'knob right -> bright', 1, lambda: go(5, 8))
     check(STYLE + ' ' + 'knob left -> settings', 2, lambda: go(2, 9))
     e.cpu.mem_write(AN + 10, b'\x01')                   # no16: byte path
-    w0 = spi['words16']
-    check(STYLE + ' ' + '8-bit SPI -> colour', 1, lambda: go(4, 12))
+    w0 = spi['words16']; s0 = an(88, fmt='I'); f0 = len(FAIL)
+    n = check(STYLE + ' ' + '8-bit SPI -> colour', 1, lambda: go(4, 12))
     if spi['words16'] != w0: FAIL.append('no16 set but 16-bit frames were sent')
+    if an(88, fmt='I') != s0:                       # v108b: a frame ran past 60 ms here: given up, plain draw finishes
+        del FAIL[f0:]
+        print('  (frame over the 60 ms budget: slide given up, page drawn the plain way)')
+        if STYLE != 'sideways': FAIL.append('up-down slide given up')
+        if n != redraw(): FAIL.append('given-up slide: picture differs from a plain redraw')
+        idle(); n0 = an(28, fmt='I'); go(2, 12); idle(); go(4, 12); idle()
+        if an(28, fmt='I') != n0: FAIL.append('sideways slide started inside the 20 s pause')
+        e.cpu.mem_write(AN + 92, struct.pack('<I', 0))   # pause over
     e.cpu.mem_write(AN + 10, b'\x00')
     check(STYLE + ' ' + '16-bit -> settings', 2, lambda: go(2, 12))
     check(STYLE + ' ' + 'slide to clock', 2, lambda: go(1, 12))
@@ -227,6 +244,20 @@ for STYLE, cfg in (('sideways', 0xff), ('up-down', 0xb0)):
     go(3, 12); disp(3); go(0x0c, 9); idle(); disp(10)
     print('stock screen mid-slide: scroll %s, start line %d, aborts %d' % (lcd['scroll'], lcd['ssa'], an(32, fmt='I') - a0))
     if lcd['scroll'] and lcd['ssa'] != 0: FAIL.append('stock screen came back on a scrolled display')
+# v108b: a reset (watchdog, fault) in the middle of a slide: noted at boot, slides stop until turned on again
+idle(); n0 = an(28, fmt='I'); go(3, 12); disp(3)
+if not an(4): FAIL.append('reset test: no slide running')
+e.call(syms['fx_rs_boot']); lcd['scroll'] = False; lcd['ssa'] = 0   # the stock boot sets the LCD up again
+mid, st_at, on_at, stop = an(76, fmt='I'), an(80), an(83), an(15)
+print('reset mid-slide: noted %d, stage %#x, slide was on %d, slides stopped %d, 16-bit off %d' % (mid, st_at, on_at, stop, an(10)))
+if mid != 1 or on_at != 1 or stop != 1 or an(10) != 1 or an(4) or an(14): FAIL.append('reset mid-slide not noted / not stopped')
+e.b(0x20000274, 1); e.cpu.mem_write(ST, struct.pack('<H', 0xffff)); idle()
+n1 = an(28, fmt='I'); go(2, 12); idle(); go(5, 8); idle()
+if an(28, fmt='I') != n1: FAIL.append('slides ran although stopped after a reset')
+e.cpu.mem_write(AN + 15, b'\x00')                 # anim.py on
+check('after reset, turned on again: -> settings', 2, lambda: go(2, 9))
+e.call(syms['fx_rs_boot'])
+if an(76, fmt='I') != 1: FAIL.append('a reset between slides was counted as mid-slide')
 print('SPI RX overflows: %d, 16-bit words %d, 8-bit bytes %d' % (spi['ovf'], spi['words16'], spi['bytes8']))
 if spi['ovf']: FAIL.append('SPI RX FIFO overflow')
 print('OK' if not FAIL else 'FAIL', *FAIL, sep='\n  ')
