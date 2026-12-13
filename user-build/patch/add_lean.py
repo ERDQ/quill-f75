@@ -23,7 +23,7 @@ ED['ui.c'] = [
 /* v105 lean: the lean fast tick (switch 7). Code copied to LEAN_AT (free RAM between the stock stack top 0x20002d60
    and SBUF 0x20005000), its state just below it. LN->go must hold LN_GO: random RAM after a power-on cannot turn it on,
    and lt_boot clears it on every reset. */
-typedef struct { uint32_t go, n, slow, t1, d, copied, fb, tset; uint32_t tab[45]; uint32_t lpw, fbm, fbu; } ln_t;   /* tab: per column port, bit, settle */
+typedef struct { uint32_t go, n, slow, t1, d, copied, fb, tset; uint32_t tab[45]; uint32_t lpw, fbm, fbu, rst, wdt; } ln_t;   /* tab: per column port, bit, settle */
 _Static_assert(sizeof(ln_t) <= 0x100, "ln_t runs into the lean code");
 #define LN ((volatile ln_t *)0x20004700)
 #define LN_GO 0x4C4E3035u
@@ -34,7 +34,11 @@ _Static_assert(sizeof(ln_t) <= 0x100, "ln_t runs into the lean code");
 ("""static void lt_boot(void) { volatile uint32_t *p = (volatile uint32_t *)LT; for (unsigned i = 0; i < sizeof(lt_t) / 4; i++) p[i] = 0; }
 """,
 """static void lt_boot(void) { volatile uint32_t *p = (volatile uint32_t *)LT; for (unsigned i = 0; i < sizeof(lt_t) / 4; i++) p[i] = 0;
-                            LN->go = 0; }   /* v105 lean */
+                            LN->go = 0;     /* v105 lean */
+                            /* v105d: why this reset happened (SYS0_RSTST, sticky: stock never clears it), kept in
+                               LN->rst, then cleared (write 1 to clear) so the next reset shows only its own reason; lt_cmd calls this
+                               again, after the clear, so a 0 there keeps the value from boot */
+                            { uint32_t r = *(volatile uint32_t *)0x40060014; if (r) { LN->rst = r; *(volatile uint32_t *)0x40060014 = r; } } }
 static void lean_arm(int on);                /* v105 lean */
 """),
 # 3. 04 DE D5: bit 4 too, and the lean state in the reply
@@ -102,6 +106,10 @@ uint32_t lean_src(uint32_t fin)
     if (!UI->fast || UI->verify || UI->scan_k != 15 || UI->sh_col != 0 || LP_ON != 0x5AFA0031u) {
         LN->fb++; LN->fbu++; LN_FT(); return 0x80; }
     LN_LP(0x5AFA0031u);                                  /* as ramscan_src, v105c: only if it changed */
+    /* v105d: v105c still reset at 16 kHz after ~1 min with no HardFault record and the watchdog flag set in SYS0_RSTST:
+       at ~85 % IRQ load a long main-loop step (bit-banged I2C, screen, flash save) misses the stock timeout (TC 0x3e).
+       While the lean tick runs, the timeout is the longest the WDT allows (TC 0xff, ~4x); stock wdt_init puts 0x3e back */
+    if (*(volatile uint32_t *)0x40010008 != 0xffu) { *(volatile uint32_t *)0x40010008 = 0x5AFA00FFu; LN->wdt++; }
     FLT->stage = 0xC01;
     LN_FT();
     if (!(t[0xA8 / 4] & 1)) { t[0xAC / 4] = 1; LN_RET(0); }
@@ -235,10 +243,10 @@ __attribute__((section(".text.zlean_end"))) void lean_end(void) {}
 static void lean_arm(int on)
 {
     LN->go = 0;
-    if (!on) return;
+    if (!on) { *(volatile uint32_t *)0x40010008 = 0x5AFA003Eu; return; }   /* v105d: stock watchdog timeout back */
     const uint16_t *s = (const uint16_t *)((uint32_t)lean_src & ~1u), *e = (const uint16_t *)((uint32_t)lean_end & ~1u);
     uint32_t n = (uint32_t)((const uint8_t *)e - (const uint8_t *)s);
-    LN->n = LN->slow = LN->fb = 0; LN->tset = 0; LN->lpw = LN->fbm = LN->fbu = 0;
+    LN->n = LN->slow = LN->fb = 0; LN->tset = 0; LN->lpw = LN->fbm = LN->fbu = LN->wdt = 0;
     if (*(volatile uint32_t *)0xe000e014 != 23999u) { LN->copied = 5; return; }
     if (e <= s || n > LEAN_MAX || ((uint32_t)s & 3)) { LN->copied = 2; return; }
     for (uint32_t i = 0; i + 1 < n / 2; i++)              /* BL / BLX imm: 0xF000-0xF7FF followed by 0xD000/0xF800 */
