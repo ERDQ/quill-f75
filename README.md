@@ -223,6 +223,33 @@ Tuş takılırsa ya da `dmesg`'de klavye sürekli `reset` oluyorsa `--remove` ç
 ortalama ~0.06 ms'ye iner (1 kHz'de 0.5 ms); klavye tuşları ~0.25 ms'de bir taradığı için 8 kHz'in 4 kHz'e
 ek kazancı küçüktür.
 
+## Türkçe karakter düzeltme (`aulad tr`, deneysel)
+
+İngilizce (US) tuş kapaklarıyla Türkçe yazarken `cok guzel` yazdığında, boşluğa bastığın anda kelimeyi `çok güzel`
+yapar. Varsayılan olarak **kapalıdır**.
+
+- **Nasıl:** aulad klavyenin tuşlarını yalnızca dinler (araya girmez, tuşlar hiç beklemez), boşluktan sonra kelimeyi
+  bir sanal klavyeyle (`Quill Turkish fix`) silip doğrusunu yazar. Türkçe kelime çevirisi Deniz Yüret'in
+  turkish-mode'undan (Emacs, MIT) alınmıştır; İngilizce kelimeler SCOWL sözlüğüyle ayrılır ve olduğu gibi kalır.
+- **Klavye düzeni:** düzeltmeler AltGr ile yazılır, o yüzden masaüstünde **Türkçe (Alt-Q)** düzeni seçili olmalı.
+  Bu düzen harflerde ve sembollerde US ile birebir aynıdır; yalnız sağ Alt AltGr olur (AltGr+c = ç, AltGr+g = ğ,
+  AltGr+i = ı, AltGr+Shift+i = İ, AltGr+o = ö, AltGr+s = ş, AltGr+u = ü).
+  - Hyprland: `input { kb_layout = tr; kb_variant = alt }`
+  - niri: `input { keyboard { xkb { layout "tr"; variant "alt"; } } }`
+  - sway: `input type:keyboard { xkb_layout tr; xkb_variant alt }`
+  - GNOME / KDE: klavye ayarlarından "Türkçe (Alt-Q)"
+- **Açma:** udev kuralını (yukarıda) yeniden kur, sonra `aulad tr on`. Durum: `aulad tr`. Kapatma: `aulad tr off`.
+  Denemek için: `aulad tr test "bugun hava cok guzel"`. Canlı izlemek için (düzeltmeleri terminale yazar): `aulad tr run`.
+- **Anlık durdurma:** iki Shift'e birlikte bas; tekrar basınca devam eder.
+- **Kendiliğinden durduğu yerler:** oyun açıkken (Steam/Proton, gamescope, Lutris, `.exe`), şifre yöneticilerinde
+  (KeePassXC, 1Password, Bitwarden) ve düzen Türkçe (Alt-Q) değilken. Başka uygulamalar için
+  `aulad prefs '{"tr_fix_skip_apps":["kitty","code"]}'` (pencere sınıfı; Hyprland/niri'de çalışır).
+- **Sınırlar:** Enter veya Tab'dan hemen önceki kelime düzeltilmez (tuş çoktan gitmiştir); ok tuşu, kısayol,
+  1,5 sn'den uzun duraklama ya da basılı tutulan tuştan sonra önceki kelimelere dokunmaz; Caps Lock açıkken çalışmaz.
+  `gore`/`göre`, `besin`/`beşin` gibi iki türlü okunabilen kelimelerde bazen yanılır.
+- **Gizlilik:** düzeltilen kelimeler hiçbir yere yazılmaz, yalnız sayısı tutulur. udev kuralı oturumdaki
+  programların bu klavyenin tuşlarını okumasına izin verir; özelliği kullanmayacaksan son üç satırı ekleme.
+
 ## Lisans
 
 Bu projenin kodu **MIT** lisanslıdır ([LICENSE](LICENSE)); yalnızca `kmod/` içindeki çekirdek modülü, Linux çekirdeği

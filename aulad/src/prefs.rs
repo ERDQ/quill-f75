@@ -4,6 +4,11 @@
 //!                                       time the keyboard appears on the cable. Off unless the user turns it on.
 //!   theme: "light" | "dark" | null      look of the quill window (null: follow the desktop)
 //!   fkey_song: false | null             false: no song progress on Esc, F1..F12 (null / missing: shown)
+//!   tr_fix: true | false | null         Turkish letters for Turkish typed on the US layout (off unless turned on)
+//!   tr_fix_keyboards: "all" | null      watch every keyboard, not only the AULA
+//!   tr_fix_games: false | null          false: keep correcting while a game runs (null: pause)
+//!   tr_fix_skip_apps: [..] | null       more window classes / app ids to leave alone (prefix, any case)
+//!   tr_fix_key_delay_us: N | null       pause between the corrector's keys, µs (default 500)
 
 use serde_json::{json, Map, Value};
 use std::io;
@@ -51,7 +56,10 @@ pub fn cmd(req: &Value) -> Value {
             let ok = match k.as_str() {
                 "scan_on_plug" => v.is_null() || matches!(v.as_str(), Some("8k" | "12k" | "16k")),
                 "theme" => v.is_null() || matches!(v.as_str(), Some("light" | "dark")),
-                "fkey_song" => v.is_null() || v.is_boolean(),
+                "fkey_song" | "tr_fix" | "tr_fix_games" => v.is_null() || v.is_boolean(),
+                "tr_fix_keyboards" => v.is_null() || v.as_str() == Some("all"),
+                "tr_fix_skip_apps" => v.is_null() || v.as_array().is_some_and(|a| a.iter().all(|s| s.is_string())),
+                "tr_fix_key_delay_us" => v.is_null() || v.as_u64().is_some_and(|n| n <= 20_000),
                 _ => false,
             };
             if !ok {
@@ -65,6 +73,9 @@ pub fn cmd(req: &Value) -> Value {
         }
         if let Err(e) = save(&m) {
             return json!({"ok": false, "error": e.to_string()});
+        }
+        if set.keys().any(|k| k.starts_with("tr_fix")) {
+            crate::trfix::reload();
         }
     }
     let mut v = Value::Object(m);
