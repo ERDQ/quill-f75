@@ -1,0 +1,15 @@
+[package]
+name = "quill"
+version = "0.1.0"
+edition = "2024"
+description = "Quill F75: settings window for the AULA F75 Max with Quill firmware (talks to aulad, or to the keyboard directly)"
+license = "MIT"
+
+[dependencies]
+aulad = { path = "../aulad" }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+serde_json = "1.0.157"
+
+[profile.release]
+lto = "thin"
+strip = true

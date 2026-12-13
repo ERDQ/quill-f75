@@ -43,10 +43,16 @@ fn open_dev(dev: &mut Option<Wired>) -> Option<&Wired> {
         return None;
     }
     if dev.as_ref().is_some_and(|d| !d.alive()) {
+        eprintln!("aulad: keyboard left the cable");
         *dev = None;
+        // most likely being plugged in again: a write to the 2.4G receiver now would hold up its setup
+        crate::dongle::rest(Duration::from_secs(30));
     }
-    if dev.is_none() {
+    if dev.is_none() && !crate::hid::held() {
         *dev = Wired::open().ok();
+        if let Some(d) = dev.as_ref() {
+            eprintln!("aulad: keyboard on the cable at {}", d.path.display());
+        }
     }
     dev.as_ref()
 }
@@ -57,6 +63,9 @@ fn open_link<'a>(dev: &'a mut Option<Wired>, tun: &'a mut Option<dongle::Tunnel>
         return Some(Link::Cable(w));
     }
     if flashing() {
+        return None;
+    }
+    if crate::dongle::resting() {
         return None;
     }
     if tun.as_ref().is_some_and(|t| !t.alive()) {
@@ -89,17 +98,22 @@ impl Worker {
 
     fn request(&mut self, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let mut ans = match self.device() {
-            None if flashing() => json!({"connected": false, "flashing": true}),
-            None if dongle::present() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
-            None => json!({"connected": false}),
-            Some(w) => match ops::run(w, req) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.dev = None;
-                    json!({"connected": false, "error": e.to_string()})
-                }
-            },
+        let mut ans = if let Some(v) = ops::run_local(req) {
+            v
+        } else {
+            match self.device() {
+                None if flashing() => json!({"connected": false, "flashing": true}),
+                None if dongle::usable() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
+                None if dongle::present() => json!({"connected": false, "dongle": true, "error": "the 2.4G receiver is not answering; trying again shortly"}),
+                None => json!({"connected": false}),
+                Some(w) => match ops::run(w, req) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.dev = None;
+                        json!({"connected": false, "error": e.to_string()})
+                    }
+                },
+            }
         };
         if let Some(o) = ans.as_object_mut() {
             o.insert("reply".into(), id);
@@ -114,7 +128,7 @@ impl Worker {
             None if flashing() => json!({"connected": false, "flashing": true}),
             None if dongle::present() => {
                 // the battery over 2.4G costs a radio round trip: once a minute
-                if self.bat_t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                if !dongle::resting() && self.bat_t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                     self.bat = dongle::battery().or(self.bat);
                     self.bat_t = Some(Instant::now());
                 }
@@ -189,7 +203,11 @@ impl Worker {
                         self.music.update(&req);
                         json!({"ok": true, "reply": req.get("id").cloned().unwrap_or(Value::Null)})
                     } else {
-                        self.request(&req)
+                        let a = self.request(&req);
+                        if req.pointer("/set/fkey_song").is_some() {
+                            self.music.poke();
+                        }
+                        a
                     };
                     let _ = tx.send(a);
                     next_poll = Instant::now();          // show the effect of the command at once

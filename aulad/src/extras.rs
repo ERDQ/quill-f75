@@ -4,6 +4,9 @@
 //!   04 D1 Claude Code usage: 5-hour and weekly limit from $XDG_RUNTIME_DIR/claude-usage.json, which the Claude
 //!        Code status line script writes ({"rate_limits": {"five_hour": {"used_percentage", "resets_at"},
 //!        "seven_day": {...}}}); sent when it changes. The keyboard counts the time to the resets down itself.
+//!   04 D2 scan speed (v98+), only when the user turned on prefs `scan_on_plug`: set once per cable connection,
+//!        after the keyboard has been up for 30 s and never within 10 minutes of a flash (the flash guard's
+//!        "press a key" check must see the keyboard as the new image left it).
 
 use crate::hid::{pk, runtime_dir};
 use crate::link::Link;
@@ -16,6 +19,14 @@ pub struct Extras {
     clock_at: Option<Instant>,
     usage: Option<(u8, u8, u8, i64, i64)>,
     usage_at: Option<Instant>,
+    seen_at: Option<Instant>, // this link appeared
+    scan_done: bool,          // scan_on_plug handled for this link
+}
+
+/// the flash lock was there within the last 10 minutes (or is there now)
+fn flashed_recently() -> bool {
+    std::fs::metadata(crate::hid::flash_lock()).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).is_some_and(|a| a < Duration::from_secs(600))
 }
 
 pub fn usage_path() -> std::path::PathBuf {
@@ -77,6 +88,8 @@ impl Extras {
             self.kind = Some(l.epoch());
             self.clock_at = None;
             self.usage = None;
+            self.seen_at = Some(Instant::now());
+            self.scan_done = false;
         }
         let _lock = if radio { None } else { crate::hid::Lock::take().ok() };
         let mut sent = false;
@@ -105,6 +118,30 @@ impl Extras {
                     Err(e) => eprintln!("aulad: usage: {e}"),
                 }
             }
+        }
+        if !radio && !self.scan_done && self.seen_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+            if let Some(3) = crate::prefs::scan_on_plug() {
+                if let (false, Link::Cable(w)) = (flashed_recently(), &l) {
+                    match crate::proto::k16_set(w, true) {
+                        Ok(Ok(())) => eprintln!("aulad: scan speed 16k set (scan_on_plug)"),
+                        Ok(Err(e)) => eprintln!("aulad: scan_on_plug 16k: {e}"),
+                        Err(e) => eprintln!("aulad: scan_on_plug 16k: {e}"),
+                    }
+                    sent = true;
+                }
+            } else if let Some(i) = crate::prefs::scan_on_plug() {
+                if !flashed_recently() {
+                    let p = crate::proto::settings_packet(&serde_json::json!({"scan": i})).expect("valid scan");
+                    match l.cmd(&p, b"ST") {
+                        Ok(_) => {
+                            eprintln!("aulad: scan speed {} set (scan_on_plug)", crate::proto::SCAN[i as usize]);
+                            sent = true;
+                        }
+                        Err(e) => eprintln!("aulad: scan_on_plug: {e}"),
+                    }
+                }
+            }
+            self.scan_done = true;
         }
         if sent {
             let _ = l.park();

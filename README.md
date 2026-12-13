@@ -45,7 +45,17 @@ unusable. The authors and distributors accept no responsibility of any kind for 
 kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve değiştirir, gecikmeyi ölçer.
 `$XDG_RUNTIME_DIR/aulad.sock` üzerinden JSON satırları kabul eder.
 
-**gui/quill_gui.py**: Quickshell kullanmayanlar için aulad ayar penceresi.
+**quill (ayar penceresi, Rust)**: Quickshell'e bağlı olmayan, kendi arayüzü olan ayar programı. Durum (bağlantı, pil,
+mod, renk, tarama hızı), ışık modları ve renk, canlı önizlemeli 16 özel efekt yuvası, klavye ayarları (debounce, SOCD,
+rapid trigger, 4/8/12/16 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
+üzerinden, çalışmıyorsa klavyeyle doğrudan konuşur. Arayüz İngilizce.
+
+**gui/quill_gui.py**: eski, basit Tk penceresi (quill'in yerine hâlâ kullanılabilir).
+
+**Güvenlik**: aulad ve quill klavyeye yalnızca Quill'in ayar komutlarını gönderir (`04 D0 D1 D2 DF E2 E3 E4 E5 E9 EC`).
+Stock komutları, firmware'in hata ayıklama / RAM komutları ve flash ya da ROM önyükleyicisine götürebilecek her şey
+`aulad/src/hid.rs` içinde reddedilir. `$XDG_RUNTIME_DIR/aula-flash.lock` varken (15 dakikaya kadar) ya da klavye ROM
+modunda (`0c45:7140`) göründüğü sürece hiçbir şey gönderilmez.
 
 ## Klasörler
 
@@ -56,7 +66,8 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 | `installer/quill_install.py` | Kurulum betiği (stock klavyeler için) |
 | `installer/fwpatch.py` | Stock'u güncelleyiciden çıkarır, yamayı uygular |
 | `aulad/` | Servis kaynakları (Rust) |
-| `gui/quill_gui.py` | Ayar penceresi (Tk) |
+| `quill/` | Ayar penceresi (Rust, egui) |
+| `gui/quill_gui.py` | Eski ayar penceresi (Tk) |
 | `extras/` | Müzik köprüsü (MPRIS), Claude Code durum satırı betiği |
 | `kmod/` | İsteğe bağlı: 2/4/8 kHz USB sorgu modülü (Linux çekirdek modülü, GPL-2.0) |
 | `udev/`, `systemd/` | Erişim kuralı, servis dosyası |
@@ -115,14 +126,43 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    systemctl --user enable --now aulad
    ```
 
-5. Ayar penceresi (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`):
+5. Ayar penceresi (Rust gerekir):
 
    ```
-   python3 gui/quill_gui.py
+   sh quill/install.sh
+   quill
    ```
+
+   Betik pencereyi `~/.local/bin/quill` olarak kurar ve uygulama menüsüne "Quill F75" olarak ekler. Her güncellemeden
+   sonra yeniden çalıştırın. Pencere açılmazsa sebebi `~/.local/state/quill.log` dosyasına yazılır.
+
+   Pencere İngilizcedir. Görünümü IBM Plex Serif Medium Italic yazı tipine göre çizilmiş sade, basılı sayfa tarzı bir
+   düzendir: kâğıt ve mürekkep renkleri, kutu yerine ince çizgilerle ayrılan bölümler, tek bir vurgu rengi; sayılar ve
+   küçük başlıklar IBM Plex Mono ile yazılır. Açık / koyu tema masaüstüne uyar ya da Settings bölümünden seçilir. `quill --page keys` gibi bir komutla doğrudan bir bölümde açılır
+   (`overview`, `lighting`, `effects`, `keys`, `performance`, `connection`, `settings`). Custom effects bölümündeki önizleme
+   firmware'in `fx_custom.c` kodunun aynısıyla hesaplanır. Eski Tk penceresi: `python3 gui/quill_gui.py`
+   (Tk gerekir: Arch `pacman -S tk`, Debian/Ubuntu `apt install python3-tk`).
+
+   quill'i güncellediğinizde 4. adımdaki aulad'ı da yeniden kurup `systemctl --user restart aulad` ile yeniden
+   başlatın. Eski bir aulad çalışıyorsa tanımadığı komutları (saat eşitleme, CPU raporu) pencere klavyeye doğrudan
+   gönderir ve üstte bir uyarı gösterir.
+
+   Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Performance bölümünde "Set again on
+   plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12/16 kHz) yeniden ayarlar; flash
+   kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
+
+   16 kHz, Quill v105b ve sonrasının RAM'den çalışan hızlı taramasıdır (`tools/k16.py on` ile aynı adımlar: 04 DE D5
+   hızlı tick, A9 settle 8, B8 57 µs; ışıklar kapalı). aulad 04 DE'den yalnızca bu adımlara izin verir. Hâlâ deneniyor:
+   klavye yeniden başlarsa 4 kHz'e döner, açıkken gecikme ölçülmez. `k16-auto.sh` kuruluysa ikisini birden açma.
+
+   Yazı tipleri (IBM Plex Serif Medium Italic, IBM Plex Mono Regular) pencereyle birlikte gelir, ayrıca kurmak gerekmez
+   (SIL Open Font License, `quill/assets/IBMPlex-OFL.txt`; dosyalar IBM'in resmi `@ibm/plex-serif` ve `@ibm/plex-mono`
+   paketlerinden alınmıştır).
 
 6. İsteğe bağlı:
-   - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`
+   - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`.
+     aulad arka ışığı artık kapağın rengine göre değiştirmez. Çalan şarkının ilerlemesi Esc ve F1–F12'de
+     görünür; quill'de Lighting > "Song on the F keys" ile kapatılıp açılır.
    - Claude Code sayfası: `extras/claude-statusline.sh` dosyasını Claude Code'un `statusLine` komutu
      olarak ayarlayın (`jq` gerekir). Betik limitleri aulad'a bırakır.
 
