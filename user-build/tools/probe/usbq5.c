@@ -25,7 +25,7 @@ int main(int argc, char **argv)
     if (fd < 0) { perror(path); return 1; }
     if (!strcmp(argv[1], "reset")) {
         int r = ioctl(fd, USBDEVFS_RESET, 0);     /* a changed configuration makes the kernel enumerate it again */
-        printf("reset: %s\n", r < 0 ? strerror(errno) : "ok");
+        printf("reset: %s\n", r == 0 || errno == ENODEV ? "ok, enumerating again" : strerror(errno));
         close(fd); return 0;
     }
     double secs = argc > 4 ? atof(argv[4]) : 3;
