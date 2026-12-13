@@ -45,6 +45,8 @@ fn open_dev(dev: &mut Option<Wired>) -> Option<&Wired> {
     if dev.as_ref().is_some_and(|d| !d.alive()) {
         eprintln!("aulad: keyboard left the cable");
         *dev = None;
+        // most likely being plugged in again: a write to the 2.4G receiver now would hold up its setup
+        crate::dongle::rest(Duration::from_secs(30));
     }
     if dev.is_none() && !crate::hid::held() {
         *dev = Wired::open().ok();
@@ -61,6 +63,9 @@ fn open_link<'a>(dev: &'a mut Option<Wired>, tun: &'a mut Option<dongle::Tunnel>
         return Some(Link::Cable(w));
     }
     if flashing() {
+        return None;
+    }
+    if crate::dongle::resting() {
         return None;
     }
     if tun.as_ref().is_some_and(|t| !t.alive()) {
@@ -98,7 +103,8 @@ impl Worker {
         } else {
             match self.device() {
                 None if flashing() => json!({"connected": false, "flashing": true}),
-                None if dongle::present() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
+                None if dongle::usable() => ops::run_dongle(req).unwrap_or_else(|e| json!({"connected": false, "dongle": true, "error": e.to_string()})),
+                None if dongle::present() => json!({"connected": false, "dongle": true, "error": "the 2.4G receiver is not answering; trying again shortly"}),
                 None => json!({"connected": false}),
                 Some(w) => match ops::run(w, req) {
                     Ok(v) => v,
@@ -122,7 +128,7 @@ impl Worker {
             None if flashing() => json!({"connected": false, "flashing": true}),
             None if dongle::present() => {
                 // the battery over 2.4G costs a radio round trip: once a minute
-                if self.bat_t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                if !dongle::resting() && self.bat_t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                     self.bat = dongle::battery().or(self.bat);
                     self.bat_t = Some(Instant::now());
                 }

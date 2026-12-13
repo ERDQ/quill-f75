@@ -87,14 +87,68 @@ fn led_report(l: &Led) -> [u8; 32] {
     r
 }
 
-/// plain write first, then with a 0x00 report-id prefix (same fallback as the driver)
-fn try_write(f: &mut std::fs::File, data: &[u8]) -> bool {
-    if f.write_all(data).is_ok() {
-        return true;
+/// A write to the receiver is an output report on its interrupt OUT endpoint: the kernel waits up to 5 s for it
+/// (keyboard not on the radio, e.g. on the cable or being replugged) and holds the hidraw lock all that time,
+/// which also stops the kernel from adding any new hidraw device, the replugged keyboard's included (each of
+/// its interfaces then waits for the write in progress). So a slow write puts the receiver to rest for a while.
+static REST_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+static BACKOFF: std::sync::Mutex<Duration> = std::sync::Mutex::new(Duration::from_secs(60));
+const SLOW: Duration = Duration::from_millis(800);
+
+/// leave the receiver alone for at least this long
+pub fn rest(d: Duration) {
+    let t = Instant::now() + d;
+    let mut r = REST_UNTIL.lock().unwrap();
+    if r.is_none_or(|x| x < t) {
+        *r = Some(t);
     }
-    let mut b = vec![0u8];
-    b.extend_from_slice(data);
-    f.write_all(&b).is_ok()
+}
+
+pub fn resting() -> bool {
+    REST_UNTIL.lock().unwrap().is_some_and(|t| Instant::now() < t)
+}
+
+/// the receiver is plugged in and may be written to now
+pub fn usable() -> bool {
+    !resting() && present()
+}
+
+fn slow_write(took: Duration) {
+    let mut b = BACKOFF.lock().unwrap();
+    let d = *b;
+    *b = (d * 2).min(Duration::from_secs(600));
+    rest(d);
+    eprintln!(
+        "aulad: the 2.4G receiver took {:.1} s to take a report (keyboard not on the radio?); leaving it alone for {} s",
+        took.as_secs_f32(),
+        d.as_secs()
+    );
+}
+
+/// plain write first, then with a 0x00 report-id prefix (same fallback as the driver); nothing while resting
+fn try_write(f: &mut std::fs::File, data: &[u8]) -> bool {
+    if resting() {
+        return false;
+    }
+    let mut once = |d: &[u8]| {
+        let t = Instant::now();
+        let ok = f.write_all(d).is_ok();
+        (ok, t.elapsed())
+    };
+    let (mut ok, mut took) = once(data);
+    if !ok && took <= SLOW {
+        let mut b = vec![0u8];
+        b.extend_from_slice(data);
+        (ok, took) = once(&b);
+    }
+    if took > SLOW {
+        slow_write(took);
+        return false;
+    }
+    if ok {
+        *BACKOFF.lock().unwrap() = Duration::from_secs(60);
+    }
+    ok
 }
 
 pub fn send_led(l: &Led) -> io::Result<()> {
@@ -161,6 +215,9 @@ pub fn battery() -> Option<u8> {
         }
         for len in [64usize, 33, 32] {
             for with_id in [false, true] {
+                if resting() {
+                    return None;
+                }
                 if !try_write(&mut f, &battery_query(with_id, len)) {
                     continue;
                 }
