@@ -28,5 +28,31 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native("Quill F75", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, page.as_deref())))))
+    // opened from the app menu there is no terminal: a window that cannot start leaves its reason in a log
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("quill crashed: {info}");
+        eprintln!("{msg}");
+        log(&msg);
+    }));
+    let r = eframe::run_native("Quill F75", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, page.as_deref())))));
+    if let Err(e) = &r {
+        let msg = format!("quill could not open its window: {e}");
+        eprintln!("{msg}");
+        log(&msg);
+    }
+    r
+}
+
+/// appends a line to $XDG_STATE_HOME/quill.log (~/.local/state/quill.log)
+fn log(msg: &str) {
+    use std::io::Write;
+    let dir = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")));
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("quill.log")) {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = writeln!(f, "[{t}] {msg}");
+        }
+    }
 }

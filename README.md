@@ -129,11 +129,12 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
 5. Ayar penceresi (Rust gerekir):
 
    ```
-   cd quill && cargo build --release
-   install -Dm755 target/release/quill ~/.local/bin/quill
-   install -Dm644 ../extras/quill-f75.desktop ~/.local/share/applications/quill-f75.desktop
+   sh quill/install.sh
    quill
    ```
+
+   Betik pencereyi `~/.local/bin/quill` olarak kurar ve uygulama menüsüne "Quill F75" olarak ekler. Her güncellemeden
+   sonra yeniden çalıştırın. Pencere açılmazsa sebebi `~/.local/state/quill.log` dosyasına yazılır.
 
    Pencere İngilizcedir. Görünümü IBM Plex Serif Medium Italic yazı tipine göre çizilmiş sade, basılı sayfa tarzı bir
    düzendir: kâğıt ve mürekkep renkleri, kutu yerine ince çizgilerle ayrılan bölümler, tek bir vurgu rengi; sayılar ve
