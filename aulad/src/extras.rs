@@ -120,7 +120,16 @@ impl Extras {
             }
         }
         if !radio && !self.scan_done && self.seen_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
-            if let Some(i) = crate::prefs::scan_on_plug() {
+            if let Some(3) = crate::prefs::scan_on_plug() {
+                if let (false, Link::Cable(w)) = (flashed_recently(), &l) {
+                    match crate::proto::k16_set(w, true) {
+                        Ok(Ok(())) => eprintln!("aulad: scan speed 16k set (scan_on_plug)"),
+                        Ok(Err(e)) => eprintln!("aulad: scan_on_plug 16k: {e}"),
+                        Err(e) => eprintln!("aulad: scan_on_plug 16k: {e}"),
+                    }
+                    sent = true;
+                }
+            } else if let Some(i) = crate::prefs::scan_on_plug() {
                 if !flashed_recently() {
                     let p = crate::proto::settings_packet(&serde_json::json!({"scan": i})).expect("valid scan");
                     match l.cmd(&p, b"ST") {

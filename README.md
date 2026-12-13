@@ -47,7 +47,7 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 
 **quill (ayar penceresi, Rust)**: Quickshell'e bağlı olmayan, kendi arayüzü olan ayar programı. Durum (bağlantı, pil,
 mod, renk, tarama hızı), ışık modları ve renk, canlı önizlemeli 16 özel efekt yuvası, klavye ayarları (debounce, SOCD,
-rapid trigger, 4/8/12 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
+rapid trigger, 4/8/12/16 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
 üzerinden, çalışmıyorsa klavyeyle doğrudan konuşur. Arayüz İngilizce.
 
 **gui/quill_gui.py**: eski, basit Tk penceresi (quill'in yerine hâlâ kullanılabilir).
@@ -148,8 +148,12 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    gönderir ve üstte bir uyarı gösterir.
 
    Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Performance bölümünde "Set again on
-   plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz) yeniden ayarlar; flash
+   plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12/16 kHz) yeniden ayarlar; flash
    kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
+
+   16 kHz, Quill v105b ve sonrasının RAM'den çalışan hızlı taramasıdır (`tools/k16.py on` ile aynı adımlar: 04 DE D5
+   hızlı tick, A9 settle 8, B8 57 µs; ışıklar kapalı). aulad 04 DE'den yalnızca bu adımlara izin verir. Hâlâ deneniyor:
+   klavye yeniden başlarsa 4 kHz'e döner, açıkken gecikme ölçülmez. `k16-auto.sh` kuruluysa ikisini birden açma.
 
    Yazı tipleri (IBM Plex Serif Medium Italic, IBM Plex Mono Regular) pencereyle birlikte gelir, ayrıca kurmak gerekmez
    (SIL Open Font License, `quill/assets/IBMPlex-OFL.txt`; dosyalar IBM'in resmi `@ibm/plex-serif` ve `@ibm/plex-mono`

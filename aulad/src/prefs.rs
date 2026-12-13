@@ -1,5 +1,5 @@
 //! Host-side preferences, ~/.config/aula-f75max/quill.json. Only things the keyboard does not keep itself:
-//!   scan_on_plug: "8k" | "12k" | null   the firmware starts every power-up at 4 kHz on purpose (a scan speed that
+//!   scan_on_plug: "8k" | "12k" | "16k" | null  the firmware starts every power-up at 4 kHz on purpose (a scan speed that
 //!                                       goes wrong cannot come back by itself); aulad can set this one again each
 //!                                       time the keyboard appears on the cable. Off unless the user turns it on.
 //!   theme: "light" | "dark" | null      look of the quill window (null: follow the desktop)
@@ -28,11 +28,12 @@ fn save(m: &Map<String, Value>) -> io::Result<()> {
     std::fs::rename(tmp, p)
 }
 
-/// the scan speed to set again on every plug-in: 1 = 8 kHz, 2 = 12 kHz, None = leave the keyboard at 4 kHz
+/// the scan speed to set again on every plug-in: 1 = 8 kHz, 2 = 12 kHz, 3 = 16 kHz, None = leave it at 4 kHz
 pub fn scan_on_plug() -> Option<u8> {
     match load().get("scan_on_plug").and_then(|v| v.as_str()) {
         Some("8k") => Some(1),
         Some("12k") => Some(2),
+        Some("16k") => Some(3),
         _ => None,
     }
 }
@@ -48,7 +49,7 @@ pub fn cmd(req: &Value) -> Value {
     if let Some(set) = req.get("set").and_then(|v| v.as_object()) {
         for (k, v) in set {
             let ok = match k.as_str() {
-                "scan_on_plug" => v.is_null() || matches!(v.as_str(), Some("8k" | "12k")),
+                "scan_on_plug" => v.is_null() || matches!(v.as_str(), Some("8k" | "12k" | "16k")),
                 "theme" => v.is_null() || matches!(v.as_str(), Some("light" | "dark")),
                 "fkey_song" => v.is_null() || v.is_boolean(),
                 _ => false,

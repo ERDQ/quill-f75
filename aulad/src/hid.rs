@@ -55,7 +55,24 @@ pub fn flashing() -> bool {
 pub const ALLOWED: [u8; 10] = [0xD0, 0xD1, 0xD2, 0xDF, 0xE2, 0xE3, 0xE4, 0xE5, 0xE9, 0xEC];
 
 pub fn allowed(p: &[u8]) -> bool {
+    if p.len() >= 2 && p[0] == 0x04 && p[1] == 0xDE {
+        return p.len() >= 7 && de_allowed(p[4], p[5], p[6]);
+    }
     p.len() >= 2 && p[0] == 0x04 && ALLOWED.contains(&p[1])
+}
+
+/// 04 DE is the firmware's RAM / debug command (it can also write RAM and run code there). Only the steps of the
+/// 16 kHz scan (Quill v105b and later, same as tools/k16.py) go through: AA report only, D5 the latency switches
+/// (set, without zeroing the counters), A9 RAM scan with settle 1-40, B8 fast tick every 50-255 us with the LEDs off,
+/// A0 back to the stock scan.
+fn de_allowed(op: u8, b5: u8, b6: u8) -> bool {
+    match op {
+        0xAA | 0xA0 => true,
+        0xD5 => b5 == 0 || b5 & 0xE0 == 0x80,
+        0xA9 => (1..=40).contains(&b5) && b6 == 0,
+        0xB8 => b5 >= 50 && b6 == 0,
+        _ => false,
+    }
 }
 
 /// hidraw node of the keyboard's vendor interface (3) when it is on the cable.
@@ -200,6 +217,13 @@ mod tests {
             assert!(!super::allowed(&[0x04, c]), "{c:02x}");
         }
         assert!(!super::allowed(&[0x05, 0xE9]));
+        // 04 DE: only the 16 kHz steps
+        for ok in [[0xAA, 0, 0], [0xD5, 0, 0], [0xD5, 0x90, 0], [0xA9, 8, 0], [0xB8, 57, 0], [0xA0, 0, 0]] {
+            assert!(super::allowed(&[0x04, 0xDE, 0, 0, ok[0], ok[1], ok[2]]), "{ok:02x?}");
+        }
+        for bad in [[0xA5, 0, 4], [0xA6, 0, 0], [0xC1, 0, 0], [0xAC, 0, 0], [0xD5, 0xC0, 0], [0xA9, 8, 3], [0xB8, 0, 0], [0xB8, 57, 2]] {
+            assert!(!super::allowed(&[0x04, 0xDE, 0, 0, bad[0], bad[1], bad[2]]), "{bad:02x?}");
+        }
         assert!(!super::allowed(&[0x04]));
     }
 }

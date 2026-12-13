@@ -945,12 +945,12 @@ impl App {
             theme::card(ui, |ui| {
                 theme::card_head(ui, "Scan rate", "The keyboard starts at 4 kHz every time it powers up (firmware v98 and later).");
                 let cur = st["scan"].as_str().unwrap_or("4k").to_string();
-                theme::row(ui, true, "Rate", "8 kHz keeps the lights and screen on. At 12 kHz the lights turn off.", |ui| {
-                    let keys = ["4k", "8k", "12k"];
+                theme::row(ui, true, "Rate", "8 kHz keeps the lights and screen on. At 12 and 16 kHz the lights turn off. 16 kHz needs firmware v105b or later and is still being tested.", |ui| {
+                    let keys = ["4k", "8k", "12k", "16k"];
                     let i = keys.iter().position(|k| *k == cur);
-                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "12 kHz"], i, !self.be.busy()) {
-                        if keys[n] == "12k" {
-                            self.confirm = Some(Confirm::Scan("12k".into()));
+                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "12 kHz", "16 kHz"], i, !self.be.busy()) {
+                        if keys[n] == "12k" || keys[n] == "16k" {
+                            self.confirm = Some(Confirm::Scan(keys[n].into()));
                         } else {
                             self.change(json!({"scan": keys[n]}));
                         }
@@ -997,6 +997,11 @@ impl App {
                 });
             });
             ui.add_space(12.0);
+            if self.settings["latency_off"].is_string() {
+                ui.label(theme::muted(ui, "Not measured at 16 kHz. Switch to a lower rate to measure."));
+                ui.add_space(4.0);
+                return;
+            }
             if lat["keys"].as_u64().unwrap_or(0) == 0 {
                 ui.label(theme::muted(ui, "Start typing to measure."));
                 ui.add_space(4.0);
@@ -1163,6 +1168,13 @@ impl App {
                 format!("The keyboard will switch to {}. If it leaves the cable, this window can reach it only through the 2.4G receiver. \
                     The keyboard's own Settings menu can switch it back.", text::connection_now(id)),
                 "Switch",
+            ),
+            Confirm::Scan(k) if k == "16k" => (
+                "Switch to 16 kHz?".to_string(),
+                "16 kHz runs the key scan from the keyboard's RAM with the lights off. It needs Quill firmware v105b or later and is \
+                    still being tested: if the keyboard restarts, it comes back at 4 kHz. Key latency is not measured while it runs. \
+                    Unplugging the keyboard brings back 4 kHz.".to_string(),
+                "Switch to 16 kHz",
             ),
             Confirm::Scan(_) => (
                 "Switch to 12 kHz?".to_string(),
