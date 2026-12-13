@@ -4,8 +4,8 @@ progress on Esc, F1..F12. Run inside the patch folder after add_lat.py and add_l
 
   - no music on/off switch any more: the music page in the knob ring and the backlight colour from the host
     always work (mus_enabled() is always 1)
-  - the old saved byte (0x9069, 0xD0 = off) now only turns the F-key progress off; a fresh image starts on.
-    If music was switched off before, the F-key song starts off and the music page comes back.
+  - the old saved byte (0x9069) now only turns the F-key progress off, with a new off value (0xD2), so the
+    F-key song starts on, also on a keyboard that had music switched off (0xD0) before.
   - protocol: same commands, new meaning. 04 E5 reply: byte 10 = 3, byte 11 = 1 (music on), byte 12 = F-key
     song on. Settings report byte 6 and the settings write mask bit 3 (value byte 3) are now the F-key song.
     The host's own flag 2 in 04 E5 sub 0x11 still has to ask for the bar too.
@@ -30,14 +30,16 @@ static void set_mus(int on)
     UI->dirty = D_ALL;
 }""",
 """/* v105e fbar: music is always on (no switch). The byte at 0x9069 that was Settings > Music (v65) is now
-   Settings > F-key song: 0xD0 = no song progress on Esc, F1..F12, anything else = shown (a fresh image starts on).
+   Settings > F-key song: 0xD2 = no song progress on Esc, F1..F12, anything else = shown (a fresh image starts on).
+   0xD2, not the old music-off 0xD0, so a keyboard that had music switched off still shows the F-key song.
+   The bar shows when the host asks for it (04 E5 sub 0x11 flag 2) and this switch is on.
    04 E5 reply: byte 10 = 3, byte 11 = 1 (music on: the host may colour the backlight), byte 12 = F-key song. */
 #define SAVED_MUS (*(const volatile uint8_t *)0x9069)
 static int mus_enabled(void) { return 1; }
-static int fbar_enabled(void) { return SAVED_MUS != 0xD0; }
+static int fbar_enabled(void) { return SAVED_MUS != 0xD2; }
 static void set_mus(int on)                       /* v105e: the F-key song switch (name kept for hx.c) */
 {
-    uint8_t b = on ? 0xD1 : 0xD0;
+    uint8_t b = on ? 0xD1 : 0xD2;
     if (SAVED_MUS != b) fx_flashw(0x9000, &b, 0x69, 1);
     UI->dirty = D_ALL;
 }"""),
