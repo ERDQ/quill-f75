@@ -43,10 +43,14 @@ fn open_dev(dev: &mut Option<Wired>) -> Option<&Wired> {
         return None;
     }
     if dev.as_ref().is_some_and(|d| !d.alive()) {
+        eprintln!("aulad: keyboard left the cable");
         *dev = None;
     }
-    if dev.is_none() {
+    if dev.is_none() && !crate::hid::held() {
         *dev = Wired::open().ok();
+        if let Some(d) = dev.as_ref() {
+            eprintln!("aulad: keyboard on the cable at {}", d.path.display());
+        }
     }
     dev.as_ref()
 }

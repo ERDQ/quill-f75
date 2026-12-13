@@ -102,6 +102,36 @@ pub struct Wired {
 
 static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A keyboard that is still starting up (or busy) can leave a feature report unanswered; the kernel then waits
+/// 5 s for it. Retrying at once only queues more 5 s waits behind it, so after one of those nothing goes to the
+/// keyboard for HOLD, and every caller gets an error at once instead.
+const HOLD: Duration = Duration::from_secs(3);
+static HOLD_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+pub fn held() -> bool {
+    HOLD_UNTIL.lock().ok().and_then(|h| *h).is_some_and(|t| std::time::Instant::now() < t)
+}
+
+/// one feature-report ioctl, timed: a timeout or a very slow answer starts the hold
+fn timed(what: &str, f: impl FnOnce() -> libc::c_int) -> io::Result<()> {
+    let t = std::time::Instant::now();
+    let r = f();
+    let took = t.elapsed();
+    let err = (r < 0).then(io::Error::last_os_error);
+    let timeout = err.as_ref().is_some_and(|e| e.raw_os_error() == Some(libc::ETIMEDOUT));
+    if timeout || took > Duration::from_secs(1) {
+        if let Ok(mut h) = HOLD_UNTIL.lock() {
+            *h = Some(std::time::Instant::now() + HOLD);
+        }
+        eprintln!("aulad: keyboard {what} took {:.1} s{}; waiting {} s before the next packet",
+            took.as_secs_f64(), err.as_ref().map(|e| format!(" ({e})")).unwrap_or_default(), HOLD.as_secs());
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 impl Wired {
     pub fn open() -> io::Result<Wired> {
         if flashing() {
@@ -124,23 +154,20 @@ impl Wired {
         if flashing() {
             return Err(io::Error::other("firmware is being flashed"));
         }
+        if held() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the keyboard is not answering yet"));
+        }
         let mut buf = [0u8; 65];
         let n = payload.len().min(64);
         buf[1..1 + n].copy_from_slice(&payload[..n]);
-        let r = unsafe { libc::ioctl(self.f.as_raw_fd(), HIDIOCSFEATURE as _, buf.as_mut_ptr()) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        timed("set", || unsafe { libc::ioctl(self.f.as_raw_fd(), HIDIOCSFEATURE as _, buf.as_mut_ptr()) })?;
         sleep(Duration::from_millis(3));
         Ok(())
     }
 
     pub fn get(&self) -> io::Result<[u8; 64]> {
         let mut buf = [0u8; 65];
-        let r = unsafe { libc::ioctl(self.f.as_raw_fd(), HIDIOCGFEATURE as _, buf.as_mut_ptr()) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        timed("get", || unsafe { libc::ioctl(self.f.as_raw_fd(), HIDIOCGFEATURE as _, buf.as_mut_ptr()) })?;
         let mut out = [0u8; 64];
         out.copy_from_slice(&buf[1..]);
         Ok(out)
