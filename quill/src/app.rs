@@ -688,12 +688,19 @@ impl App {
                     });
                 });
                 // music mode (backlight from the album cover) is off for good; only the F-key progress stays, as an option
+                // firmware v105e and later keep this switch on the keyboard too (settings field 3, which older
+                // firmware used for music mode), so the window and the keyboard's own Settings row stay one switch
                 theme::row(ui, false, "Song on the F keys", "Esc and F1 to F12 fill up as the playing song goes on. Needs aulad.", |ui| {
-                    let mut on = self.prefs["fkey_song"].as_bool() != Some(false);
+                    let host = self.prefs["fkey_song"].as_bool() != Some(false);
+                    let kb = self.settings["music"].as_bool();
+                    let mut on = host && kb != Some(false);
                     if ui.add(Toggle(&mut on)).changed() {
                         let v = if on { Value::Null } else { json!(false) };
                         self.prefs["fkey_song"] = v.clone();
                         self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"fkey_song": v}}));
+                        if kb.is_some() && kb != Some(on) {
+                            self.change(json!({"music": on}));
+                        }
                     }
                 });
             });

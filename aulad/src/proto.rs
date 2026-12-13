@@ -250,7 +250,7 @@ mod tests {
 pub const CONN: [&str; 4] = ["switch", "cable", "bt", "2.4g"];
 pub const SCAN: [&str; 3] = ["4k", "8k", "12k"];
 
-/// 04 D2 packet from {"debounce": 1-30, "socd": bool, "rt": 0-6, "music": bool, "brightness": 0-5, "speed": 0-5,
+/// 04 D2 packet from {"debounce": 1-30, "socd": bool, "rt": 0-6, "music": bool (v105e and later: the F-key song switch; before: music mode), "brightness": 0-5, "speed": 0-5,
 /// "latency_reset": true, "connection": "switch|cable|bt|2.4g", "scan": "4k|8k|12k"}; Err names the bad field.
 /// scan (firmware v98): 8k keeps LEDs and screen, 12k turns the LEDs off; not saved, every replug starts at 4k
 pub fn settings_packet(set: &Value) -> Result<[u8; 64], String> {
