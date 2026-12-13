@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v107: bulk endpoint probe. Run inside the patch folder after add_lat.py, add_lean.py, add_fbar.py and add_p3.py.
+"""v107/v107b: bulk endpoint probe. Run inside the patch folder after add_lat.py, add_lean.py, add_fbar.py and add_p3.py.
 
 Question it answers: does this computer's USB controller ask a full-speed *bulk* IN endpoint more often than the
 125 us floor of interrupt endpoints? Bulk endpoints have no polling interval: while a read is waiting, the controller
@@ -11,9 +11,11 @@ Nothing changes until the host asks for it:
                The host only sees it after a USB reset (the probe tool does one). After the 30 s, or after 04 DE C6,
                the next reset or replug gives the normal 4-interface configuration again.
   04 DE C6     end the 30 s window now.
-  04 DE C7     start: EP5 is armed with 8 zero bytes and armed again on every host ACK (EPnCTL only, no copy), so
-               every IN the host sends gets data. Counts ACKs and the time between two ACKs in 4 us bins.
-               Stops by itself after 20000 ACKs.
+  04 DE C7 0 d start: EP5 is armed with 8 zero bytes and armed again after every host ACK (EPnCTL only, no copy).
+               Counts ACKs and the time between two ACKs in 4 us bins. d = 0: re-arm at once, stop after 20000
+               ACKs. v107b: d = 1..100 waits d us after the ACK before re-arming (busy wait in the USB interrupt,
+               so it stops after 8000 ACKs); the host's INs meanwhile get NAKs. Answers whether the controller
+               keeps asking inside one 125 us slot, i.e. whether the second packet can be placed at ~62 us.
   04 DE CD p   report page p: 0 counts, 1 gap bins 0-63 us, 2 gap bins 64-127 us (u16 each).
 
 EP5 is already set up by the stock USB init (64 B buffer at USB SRAM 0x140) and enabled by SET_CONFIGURATION;
@@ -35,10 +37,10 @@ CFG = ('09 02 84 00 05 01 00 a0 32 '
 CFG_BYTES = bytes.fromhex(CFG)
 assert len(CFG_BYTES) == 0x84
 
-Q5_CODE = """/* v107: bulk endpoint probe (04 DE C5 window, C6 end, C7 start, CD p report), see add_bulk.py */
+Q5_CODE = """/* v107b: bulk endpoint probe (04 DE C5 window, C6 end, C7 d start with re-arm delay d us, CD p report), see add_bulk.py */
 const uint8_t q5_cfg[132] = { %s };
 typedef struct {
-    uint32_t on, win, t_win, n5, t0, t_end, tl, over, busy, served;
+    uint32_t on, win, t_win, n5, t0, t_end, tl, over, busy, served, dly, nmax;
     uint16_t g[32];                                       /* time between two EP5 ACKs, 4 us bins 0..127 us */
 } q5_t;
 #define Q5 ((volatile q5_t *)0x20004500)
@@ -81,8 +83,10 @@ static void q5_irq(uint32_t s)
         else Q5->over++;
     }
     Q5->tl = t;
+    if (Q5->n5 >= Q5->nmax) { Q5->on = 0; Q5->t_end = t; return; }
+    uint32_t dl = Q5->dly;                                /* v107b: hand the endpoint back dl us after this ACK */
+    for (uint32_t k = 0; dl && k < 4000u && (now_us() | 1) - t < dl; k++) ;
     q5_rearm();
-    if (Q5->n5 >= 20000) { Q5->on = 0; Q5->t_end = t; }
 }
 static void q5_cmd(volatile uint8_t *pk, int op)
 {
@@ -92,6 +96,8 @@ static void q5_cmd(volatile uint8_t *pk, int op)
         uint32_t w = Q5->win, tw = Q5->t_win, sv = Q5->served;
         for (unsigned i = 0; i < sizeof(q5_t) / 4; i++) ((volatile uint32_t *)Q5)[i] = 0;
         Q5->win = w; Q5->t_win = tw; Q5->served = sv;
+        uint32_t dl = pk[6];
+        Q5->dly = dl > 100 ? 100 : dl; Q5->nmax = dl ? 8000 : 20000;
         Q5->t0 = now_us() | 1; Q5->on = Q5_ON;
         if (EP_ARM(5, q5_zero, 8)) Q5->busy++;
         pk[5] = 0;
@@ -100,9 +106,9 @@ static void q5_cmd(volatile uint8_t *pk, int op)
     volatile uint8_t *o = pk + 8;
     o[0] = 'Q'; o[1] = '5'; o[2] = Q5->on == Q5_ON; o[3] = (uint8_t)page;
     if (page == 0) {
-        uint32_t v[8] = { Q5->n5, Q5->t0, Q5->t_end, Q5->over, Q5->busy, Q5->served, (uint32_t)q5_window(),
-                          *(volatile uint32_t *)(0x4005c018u + 4u * 5u) };
-        for (int i = 0; i < 8; i++) for (int b = 0; b < 4; b++) o[4 + i * 4 + b] = (uint8_t)(v[i] >> 8 * b);
+        uint32_t v[10] = { Q5->n5, Q5->t0, Q5->t_end, Q5->over, Q5->busy, Q5->served, (uint32_t)q5_window(),
+                           *(volatile uint32_t *)(0x4005c018u + 4u * 5u), Q5->dly, Q5->nmax };
+        for (int i = 0; i < 10; i++) for (int b = 0; b < 4; b++) o[4 + i * 4 + b] = (uint8_t)(v[i] >> 8 * b);
     } else {
         for (int i = 0; i < 16; i++) { uint16_t v = Q5->g[(page - 1) * 16 + i]; o[4 + i * 2] = (uint8_t)v; o[5 + i * 2] = (uint8_t)(v >> 8); }
     }
@@ -163,7 +169,7 @@ def main():
     open(p, 'w').write(t)
     open(m, 'w').write(mi)
     print('patched ui.c, make_image.py')
-    print('v107 bulk probe applied: 04 DE C5 window, C7 start, CD report')
+    print('v107b bulk probe applied: 04 DE C5 window, C7 d start (re-arm delay d us), CD report')
 
 
 if __name__ == '__main__':

@@ -5,7 +5,7 @@ so a normal plug-in always gets the stock 4-interface keyboard. Steps: C5, USB r
 interfaces), usbq5 keeps 32 bulk requests queued on 0x85 while the firmware counts EP5 packets (C7), then C6 and a
 second reset bring the stock configuration back. If anything goes wrong: wait 30 s, unplug and replug.
 
-Run as your user (not with sudo); it asks for sudo once for the usbfs part. aulad stopped, f75_poll unloaded."""
+Usage: pollbulk.py [delay_us ...]  e.g. 0 20 40 60. Run as your user (not with sudo); it asks for sudo once for the usbfs part. aulad stopped, f75_poll unloaded."""
 import os, glob, gc, fcntl, signal, struct, subprocess, sys, time
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -63,12 +63,12 @@ def dev():
     return None
 
 
-def tx(op, page=0):
+def tx(op, page=0, arg=0):
     global w
     for _ in range(300):
         try:
             if w is None: w = A.Wired(A.wired_node())
-            w.set([4, 0xDE, 0, 0, op, page] + [0] * 58); r = bytes(w.get())
+            w.set([4, 0xDE, 0, 0, op, page, arg] + [0] * 57); r = bytes(w.get())
             if r[1] == 0xDE and r[8:10] == b'Q5' and r[11] == page: return r[8:]
         except SystemExit: raise
         except Exception: drop()
@@ -98,7 +98,7 @@ if not os.path.exists(Q5):
     subprocess.run(['gcc', '-O2', '-Wall', '-o', Q5, Q5 + '.c'], check=True)
 subprocess.run(['sudo', '-v'], check=True)
 signal.signal(signal.SIGALRM, timeout); signal.alarm(60)
-say('start (takes about 20 s; the keyboard drops off USB twice for a moment)')
+say('start (about 10 s plus 6 s per delay; the keyboard drops off USB twice for a moment)')
 x = dev()
 if not x: sys.exit('keyboard not found')
 if x[2] != 4: print('note: keyboard has %d interfaces now' % x[2])
@@ -109,31 +109,41 @@ if not x or x[2] != 5:
     tx(0xC6)
     sys.exit('the keyboard did not come back with 5 interfaces (%s); window closed, replug if typing stops' % (x,))
 say('keyboard back with 5 interfaces (bus %d dev %d)' % (x[0], x[1]))
-rd = subprocess.Popen(['sudo', Q5, 'read', str(x[0]), str(x[1]), '6'])
-time.sleep(0.7)
-tx(0xC7); t_start = time.time()
-say('probe running, reading 0x85 for 5 s')
-rd.wait()
-o = tx(0xCD, 0)
-n5, t0, tend, over, busy, served, win, ctl = struct.unpack_from('<8I', o, 4)
-h = struct.unpack_from('<16H', tx(0xCD, 1), 4) + struct.unpack_from('<16H', tx(0xCD, 2), 4)
+DELAYS = [int(a) for a in sys.argv[1:]] or [0]
+
+
+def run(d):
+    rd = subprocess.Popen(['sudo', Q5, 'read', str(x[0]), str(x[1]), '4' if d else '6'])
+    time.sleep(0.7)
+    tx(0xC7, 0, d); t_start = time.time()
+    say('probe running with re-arm delay %d us' % d)
+    rd.wait()
+    o = tx(0xCD, 0)
+    n5, t0, tend, over, busy, served, win, ctl = struct.unpack_from('<8I', o, 4)
+    h = struct.unpack_from('<16H', tx(0xCD, 1), 4) + struct.unpack_from('<16H', tx(0xCD, 2), 4)
+    dt = (tend - t0) / 1e6 if tend else time.time() - t_start
+    return d, n5, dt, tend, over, busy, served, h
+
+
+signal.alarm(30 + 8 * len(DELAYS))
+R = [run(d) for d in DELAYS]
 tx(0xC6)
 say('restoring the stock configuration')
 y = reset_and_wait(4)
 signal.alarm(0)
 say('stock configuration back:', bool(y and y[2] == 4), '' if y and y[2] == 4 else '(unplug and replug)')
 
-dt = (tend - t0) / 1e6 if tend else time.time() - t_start
-print('\nfirmware: %d EP5 packets in %.3f s = %.0f /s%s | gaps >= 128 us: %d | arm busy %d | descriptor served %d' %
-      (n5, dt, n5 / dt if dt else 0, '' if tend else ' (still running)', over, busy, served))
-tot = sum(h) + over or 1
-print('time between two EP5 packets (us):')
-for i, g in enumerate(h):
-    if g: print('  %3d-%3d: %6d  %s' % (i * 4, i * 4 + 3, g, '#' * int(40 * g / tot)))
-if over: print('  128+   : %6d  %s' % (over, '#' * int(40 * over / tot)))
-rate = n5 / dt if dt else 0
-fast = sum(h[:28]) / tot
-print()
-if rate > 10000 and fast > 0.5: print('BULK IS FASTER: %.0f packets/s, %.0f %% of gaps under 112 us. The 125 us limit does not hold here.' % (rate, 100 * fast))
-elif n5 == 0: print('no EP5 packets: the host did not read 0x85 (see the host line above)')
-else: print('bulk is not faster: %.0f packets/s, %.0f %% of gaps under 112 us.' % (rate, 100 * fast))
+for d, n5, dt, tend, over, busy, served, h in R:
+    rate = n5 / dt if dt else 0
+    tot = sum(h) + over or 1
+    print('\n=== re-arm delay %d us: %d EP5 packets in %.3f s = %.0f /s%s | arm busy %d' %
+          (d, n5, dt, rate, '' if tend else ' (still running)', busy))
+    print('time between two EP5 packets (us):')
+    for i, g in enumerate(h):
+        if g: print('  %3d-%3d: %6d  %s' % (i * 4, i * 4 + 3, g, '#' * int(40 * g / tot)))
+    if over: print('  128+   : %6d  %s' % (over, '#' * int(40 * over / tot)))
+    known = sum((i * 4 + 2) * g for i, g in enumerate(h))
+    ov = (dt * 1e6 - known) / over if over and tend else 130.0      # mean of the 128+ gaps
+    S = known + ov * over
+    S2 = sum((i * 4 + 2) ** 2 * g for i, g in enumerate(h)) + ov * ov * over
+    print('average wait for a key: %.0f us (8K interrupt: 62.5, 16K: 31)' % (S2 / (2 * S) if S else 0))

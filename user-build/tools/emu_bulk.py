@@ -198,7 +198,7 @@ for k in range(NF):
 check(ok, 'every EP5 ACK re-arms EP5 with 8 B')
 ack(0x100, 0x4005c01c, t + 5)
 def page(p):
-    usb(0xDE, 0xCD, p); return bytes(mu.mem_read(USBPKT + 8, 40))
+    usb(0xDE, 0xCD, p); return bytes(mu.mem_read(USBPKT + 8, 48))
 v = struct.unpack_from('<8I', page(0), 4)
 check(v[0] == NF, 'n5 counts EP5 ACKs only (%d)' % v[0])
 h = list(struct.unpack_from('<16H', page(1), 4)) + list(struct.unpack_from('<16H', page(2), 4))
@@ -209,10 +209,37 @@ for k in range(NF):
     t += 300; ack(0x1000, EP5CTL, t)
 v = struct.unpack_from('<8I', page(0), 4)
 check(v[3] == NF, 'gaps of 128 us and more counted as over (%d)' % v[3])
-w32(0x20004500 + 12, 19999)
+w32(0x20004500 + 12, 19999)  # n5
 ack(0x1000, EP5CTL, t + 20)
 check(r32(0x20004500) == 0, 'stops after 20000 ACKs')
 w32(EP5CTL, 0x80000000); ack(0x1000, EP5CTL, t + 40)
 check(r32(EP5CTL) == 0x80000000, 'no re-arm once stopped')
 check(r32(0x20004400) == 0, 'v105f probe untouched')
+
+# ---- v107b: delayed re-arm ----
+if 'dly' in open(sys.argv[2].replace('fx.elf', 'ui.c')).read():
+    w32(EP5CTL, 0x80000000)
+    usb(0xDE, 0xC7, 0, 60)
+    v = struct.unpack_from('<10I', bytes(mu.mem_read(USBPKT + 8, 48)), 4)
+    check(v[8] == 60 and v[9] == 8000, 'C7 0 60: delay 60 us, stops after 8000 (%d, %d)' % (v[8], v[9]))
+    tt = 9e7; okd = True; spent = []
+    for k in range(20):
+        tt += 150
+        state['cyc'] = int(tt * 48); w32(EP5CTL, 0x80000000)
+        w32(INSTS, 0x1000); call(syms['fx_usbirq']); w32(INSTS, 0)
+        spent.append(us() - tt); okd &= r32(EP5CTL) == 0xa0000008
+    check(okd, 'delayed: EP5 re-armed before the interrupt returns')
+    check(min(spent) >= 60 and max(spent) < 75, 'delayed: re-arm 60..75 us after the ACK (%.1f..%.1f)' % (min(spent), max(spent)))
+    v = struct.unpack_from('<10I', page(0), 4)
+    check(v[0] == 20, 'delayed: 20 ACKs counted (%d)' % v[0])
+    usb(0xDE, 0xC7, 0, 200)
+    v = struct.unpack_from('<10I', bytes(mu.mem_read(USBPKT + 8, 48)), 4)
+    check(v[8] == 100, 'delay capped at 100 us (%d)' % v[8])
+    w32(0x20004500 + 12, 7999); tt += 300; state['cyc'] = int(tt * 48); w32(EP5CTL, 0x80000000)
+    w32(INSTS, 0x1000); call(syms['fx_usbirq']); w32(INSTS, 0)
+    check(r32(0x20004500) == 0 and r32(EP5CTL) == 0x80000000 and us() - tt < 20, 'delayed: stops at 8000, no wait, no re-arm')
+    usb(0xDE, 0xC7, 0, 0)
+    v = struct.unpack_from('<10I', bytes(mu.mem_read(USBPKT + 8, 48)), 4)
+    check(v[8] == 0 and v[9] == 20000, 'C7 0 0: no delay, 20000 (%d, %d)' % (v[8], v[9]))
+    usb(0xDE, 0xC6)
 print('\n%d failure(s)' % fails)
