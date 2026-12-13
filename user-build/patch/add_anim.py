@@ -3,14 +3,16 @@
 (v105e), or after add_bat.py too (v105h).
 
   - a page change (knob right / left, entering or leaving a menu page, clock <-> music / usage, GIF -> our pages)
-    slides the old page out and the new one in, using the LCD controller's own vertical scroll: right / entering =
-    the new page comes up from below, left / leaving = it comes down from above
-  - the new page is still drawn strip by strip, but each strip goes into LCD memory lines that are out of sight at
-    that moment (the LCD has 162 lines, 128 are shown), so no full frame buffer is needed and nothing tears
+    slides the new page in. Two styles, Settings > "Geçiş efekti" / "Page slide" steps Yana -> Dikey -> Kapalı:
+    * Yana / sideways (default): the new page slides in over the old one, from the right (knob right / entering)
+      or the left (knob left / leaving). The panel cannot scroll sideways, so each frame draws the new page again
+      and sends only its visible columns: about one plain page draw per frame
+    * Dikey / up-down: the LCD controller's own vertical scroll moves both pages; the new page is drawn into memory
+      lines that are out of sight at that moment (162 lines, 128 shown), so it costs only a few bytes per frame
   - page pixels go out as 16-bit SPI frames (checked with a loopback test at the first draw, byte path if it fails):
-    every full redraw is about twice as fast as before, also with the slide switched off
-  - Settings > "Geçiş efekti" / "Page slide" switches it (saved at 0x906c; a fresh image starts on)
-  - tools/anim.py: state, speed, a slow demo slide, and "flip" in case this panel scrolls the other way round
+    a plain page draw takes about a fifth less time
+  - saved at 0x906c (a fresh image starts on, sideways)
+  - tools/anim.py: state, style, speed, a slow demo slide, and "flip" in case the panel scrolls the other way round
   - main loop only, nothing in the key-scan interrupt; at 12/16 kHz scan pages are drawn as before
 
 ui.c comes fresh from the build commands (.pre_aurora copy); anim.c is written by this script.
@@ -36,7 +38,10 @@ def main():
 
     # 1. pixel output through spi_out (16-bit frames when the self-test passed)
     rep("static void flush_strip(int rows)\n",
-        "static void spi_out(const uint16_t *p, int n); static int an_enabled(void);   /* v108 anim: anim.c */\nstatic void flush_strip(int rows)\n")
+        "static void spi_out(const uint16_t *p, int n); static int an_enabled(void); static int an_vert(void);\n"
+        "static int an_hflush(int rows);                   /* v108 anim: anim.c */\nstatic void flush_strip(int rows)\n")
+    rep("static void flush_strip(int rows)\n{\n",
+        "static void flush_strip(int rows)\n{\n    if (an_hflush(rows)) return;                         /* v108 anim: sideways slide frame */\n")
     rep("            spi_row(SBUF + y * 128 + x, 32);\n", "            spi_out(SBUF + y * 128 + x, 32);   /* v108 anim */\n")
     # 2. anim.c after hx.c
     rep('#include "hx.c"                                   /* v66: clock, Claude usage page, 2.4G tunnel */\n',
@@ -65,13 +70,13 @@ def main():
     rep('T("Gecikme testi", "Latency test") };', 'T("Geçiş efekti", "Page slide"), T("Gecikme testi", "Latency test") };')
     i = s.find('const char *v[%d] = {' % (n + 1)); j = s.find('">" };', i)
     if i < 0 or j < 0 or j - i > 900: sys.exit('add_anim: settings value array end not found')
-    s = s[:j] + 'an_enabled() ? T("Açık", "On") : T("Kapalı", "Off"), ">" };   /* v108 anim */' + s[j + len('">" };'):]
+    s = s[:j] + '!an_enabled() ? T("Kapalı", "Off") : an_vert() ? T("Dikey", "Up-down") : T("Yana", "Sideways"), ">" };   /* v108 anim */' + s[j + len('">" };'):]
     m = re.search(r'    if \(UI->dbm == 4\) sel = (\d+);', s)
     if not m: sys.exit('add_anim: latency row select not found')
     ls = int(m.group(1))
     rep(m.group(0), '    if (UI->dbm == 11) sel = %d;                        /* v108 anim: Page slide row */\n'
                     '    if (UI->dbm == 4) sel = %d;' % (ls, ls + 1))
-    rep('fbar_enabled() * 99991', 'fbar_enabled() * 99991 + an_enabled() * 4243')
+    rep('fbar_enabled() * 99991', 'fbar_enabled() * 99991 + an_enabled() * 4243 + an_vert() * 4271')
     m = re.search(r'        \} else if \(UI->dbm == 4\) \{ +/\* Latency test row selected \*/\n'
                   r'            if \(ev == EV_LEFT\) \{ UI->dbm = (\d+); ev_pop\(\); return; \}', s)
     if not m: sys.exit('add_anim: latency row block not found')
@@ -79,9 +84,12 @@ def main():
     rep('            if (ev == EV_RIGHT) { UI->dbm = 4; ev_pop(); return; }\n',
         '            if (ev == EV_RIGHT) { UI->dbm = 11; ev_pop(); return; }\n')
     blk = m.group(0)
-    rep(blk, ('        } else if (UI->dbm == 11) {                      /* v108 anim: Page slide row: press switches it */\n'
+    rep(blk, ('        } else if (UI->dbm == 11) {                      /* v108 anim: Page slide row: press steps it */\n'
               '            if (ev == EV_LEFT) { UI->dbm = %d; ev_pop(); return; }\n'
-              '            if (ev == EV_PRESS) { an_save(!an_enabled(), an_flip(), an_speed()); ev_pop(); return; }\n'
+              '            if (ev == EV_PRESS) {                         /* sideways -> up-down -> off -> sideways */\n'
+              '                int m = !an_enabled() ? 2 : an_vert(); m = (m + 1) %% 3;\n'
+              '                an_save(m != 2, an_flip(), an_speed(), m == 1); ev_pop(); return;\n'
+              '            }\n'
               '            if (ev == EV_RIGHT) { UI->dbm = 4; ev_pop(); return; }\n' % prev)
         + blk.replace('UI->dbm = %d;' % prev, 'UI->dbm = 11;'))
     s = s.replace('/* ---------- new screen UI (included from fx.c) ----------',
@@ -104,7 +112,7 @@ ANIM = r'''/* ---------- v108: smooth page changes on the screen (written by add
    after a loopback self-test at the first draw; if the test fails the old byte path stays.
    Main loop only, nothing in the key-scan interrupt. Not at 12/16 kHz scan (drawn as before there). */
 #define AN ((an_t *)0x20004500)                       /* 0x20004500..0x200045ff: free (BAT 0x20004600, LN 0x20004700) */
-#define AN_MAGIC 0x414E3038u
+#define AN_MAGIC 0x414E3039u
 #define SAVED_ANIM (*(const volatile uint8_t *)0x906c)  /* 0xA0 | off | flip << 1 | speed << 2, else defaults */
 #define SPI0_CTRL0 (*(volatile uint32_t *)0x4001c000)
 #define AN_LINES 162
@@ -114,7 +122,7 @@ static int hs_active(void); static void scan_now(void);
 typedef struct {
     uint32_t magic;
     uint8_t on, dir, sid_prev, ok16;                  /* dir 1: content moves up, 2: down. ok16 0 untested 1 ok 2 no */
-    uint8_t gap, demo, no16, sid_cur, res, pad[3];
+    uint8_t gap, demo, no16, sid_cur, res, hz, pad[2];   /* hz: this slide is sideways (software) */
     int16_t k; uint16_t todo;                         /* k: lines moved (0..162); todo: strips of the new page to draw */
     uint32_t t0, dur;                                 /* us */
     uint32_t n_anim, n_abort, frames, slices, max_slice, work, last_work, last_dur, fail16, lag;
@@ -124,13 +132,14 @@ _Static_assert(sizeof(an_t) <= 0x100, "an_t runs into BAT");
 #define SID_GIF  0x30
 #define SID_NONE 0xff
 
-static int an_cfg_ok(void) { return (SAVED_ANIM & 0xF0) == 0xA0; }
+static int an_cfg_ok(void) { return (SAVED_ANIM & 0xE0) == 0xA0; }
 static int an_enabled(void) { return !(an_cfg_ok() && (SAVED_ANIM & 1)); }
 static int an_flip(void) { return an_cfg_ok() && (SAVED_ANIM & 2); }
 static int an_speed(void) { return an_cfg_ok() ? (SAVED_ANIM >> 2) & 3 : 0; }
-static void an_save(int on, int flip, int speed)
+static int an_vert(void) { return an_cfg_ok() && (SAVED_ANIM & 0x10); }   /* 0: sideways (default), 1: up / down */
+static void an_save(int on, int flip, int speed, int vert)
 {
-    uint8_t b = (uint8_t)(0xA0 | (on ? 0 : 1) | (flip ? 2 : 0) | ((speed & 3) << 2));
+    uint8_t b = (uint8_t)(0xA0 | (on ? 0 : 1) | (flip ? 2 : 0) | ((speed & 3) << 2) | (vert ? 0x10 : 0));
     if (SAVED_ANIM != b) fx_flashw(0x9000, &b, 0x6c, 1);
     UI->dirty = D_ALL;
 }
@@ -231,11 +240,18 @@ static void an_abort(void)                            /* before the stock code d
 {
     if (AN->magic != AN_MAGIC || !AN->on) return;
     AN->on = 0; AN->n_abort++;
-    if (AN->gap && BLIT_READY == 1) an_scroll_off();
+    if (AN->gap && !AN->hz && BLIT_READY == 1) an_scroll_off();
+}
+/* knob right / entering a page: the new page comes from below (up / down) or from the right (sideways) */
+static int an_evdir(int sid)
+{
+    int ev = UI->evlog[(UI->evpos - 1) & 7];
+    return ev == AN_EV_LEFT ? 2 : ev == AN_EV_RIGHT ? 1 : an_sub(sid) ? 1 : 2;
 }
 static void an_start(int dir, int sid)
 {
     AN->on = 1; AN->dir = (uint8_t)dir; AN->k = 0; AN->todo = 0xffff; AN->gap = 0; AN->sid_cur = (uint8_t)sid;
+    AN->hz = (uint8_t)!an_vert();
     AN->dur = an_dur(); AN->work = 0; AN->lag = 0; AN->n_anim++;
     UI->strips = 0;
 }
@@ -248,6 +264,10 @@ static void an_after_body(void)
     int sid = an_sid();
     if (AN->on) {
         if (hs_active() || DISP_BLOCK == 5) { an_abort(); UI->strips = 0xffff; AN->sid_prev = (uint8_t)sid; return; }
+        if (AN->hz) {                                 /* sideways: every frame draws the whole new page anyway */
+            if (sid != AN->sid_cur) an_start(an_evdir(sid), sid);   /* another page: slide it in over this one */
+            UI->strips = 0; AN->sid_prev = (uint8_t)sid; return;
+        }
         if (sid != AN->sid_cur) { AN->sid_cur = (uint8_t)sid; UI->strips = 0xffff; }
         AN->todo |= UI->strips; UI->strips = 0;
         AN->sid_prev = (uint8_t)sid;
@@ -258,9 +278,7 @@ static void an_after_body(void)
         int d = AN->demo; AN->demo = 0; an_start(d, sid); AN->dur = 1600000u; AN->sid_prev = (uint8_t)sid; return;
     }
     if (full && sid != AN->sid_prev && AN->sid_prev != SID_NONE && an_enabled() && !hs_active() && BLIT_READY == 1) {
-        int ev = UI->evlog[(UI->evpos - 1) & 7];
-        int dir = ev == AN_EV_LEFT ? 2 : ev == AN_EV_RIGHT ? 1 : an_sub(sid) ? 1 : 2;
-        an_start(dir, sid);
+        an_start(an_evdir(sid), sid);
     }
     AN->sid_prev = (uint8_t)sid;
 }
@@ -299,13 +317,14 @@ static void an_gap(void)                              /* the 34 hidden lines in 
         CS_PORT[0x24 / 4] = 0x100;
     }
 }
-static int an_pos(uint32_t el)                        /* ease-out cubic: fast start, soft stop */
+static int an_ease(uint32_t el, int n)               /* ease-out cubic: fast start, soft stop; 0 .. n */
 {
-    if (el >= AN->dur) return AN_LINES;
+    if (el >= AN->dur) return n;
     uint32_t u = ((AN->dur - el) >> 4) * 1024u / (AN->dur >> 4);   /* 1024 .. 0 */
     uint32_t c = ((u * u) >> 10) * u >> 10;
-    return AN_LINES - (int)((AN_LINES * c) >> 10);
+    return n - (int)(((uint32_t)n * c) >> 10);
 }
+static int an_pos(uint32_t el) { return an_ease(el, AN_LINES); }
 static void an_finish(void)
 {
     an_scroll_off();
@@ -313,9 +332,42 @@ static void an_finish(void)
     AN->last_work = AN->work; AN->last_dur = now_us() - AN->t0;
 }
 /* runs for at most ~8 ms, then the main loop goes on; the slide keeps its timing across calls */
+/* sideways (software): the new page slides in over the old one, which stays where it is. The panel can only scroll
+   up / down by itself, so each frame draws the whole new page again and sends only its visible columns: s columns
+   at the right (dir 1) or left (dir 2) edge. One frame per call (about the cost of one plain page draw). */
+static int an_hflush(int rows)                        /* called by flush_strip: 1 = done here */
+{
+    if (AN->magic != AN_MAGIC || !AN->on || !AN->hz) return 0;
+    int s = AN->k;
+    if (s <= 0) return 1;
+    int x0 = AN->dir == 1 ? 128 - s : 0, src = AN->dir == 1 ? 0 : 128 - s;
+    for (int y = 0; y < rows; y++) {
+        ((void (*)(int, int, int, int))(0x6906 | 1))(x0, sy0 + y, x0 + s - 1, sy0 + y);
+        CS_PORT[0x28 / 4] = 0x100;
+        for (int x = 0; x < s; x += 32) { spi_out(SBUF + y * 128 + src + x, s - x < 32 ? s - x : 32); scan_only(); }
+        CS_PORT[0x24 / 4] = 0x100;
+        scan_only();
+    }
+    return 1;
+}
+static void an_run_h(void)
+{
+    uint32_t ts = now_us();
+    if (!AN->gap) { AN->gap = 1; AN->t0 = ts; }
+    int tgt = an_ease(ts - AN->t0, 128);
+    if (tgt <= AN->k) tgt = AN->k + 1;                /* at least a column a frame */
+    if (tgt > 128) tgt = 128;
+    AN->k = (int16_t)tgt;
+    for (int i = 0; i < 16; i++) { UI->strips = (uint16_t)(1 << i); draw_strip(); scan_now(); }
+    UI->strips = 0; AN->frames++;
+    uint32_t d = now_us() - ts;
+    AN->work += d; AN->slices++; if (d > AN->max_slice) AN->max_slice = d;
+    if (AN->k >= 128) { AN->on = 0; AN->todo = 0; AN->last_work = AN->work; AN->last_dur = now_us() - AN->t0; }
+}
 static void an_run(void)
 {
     if (BLIT_READY != 1) return;
+    if (AN->hz) { an_run_h(); return; }
     uint32_t ts = now_us();
     if (!AN->gap) { an_gap(); an_scroll_def(); an_scroll(an_v(0)); AN->gap = 1; AN->t0 = now_us(); AN->work += AN->t0 - ts; }
     for (;;) {
@@ -346,15 +398,15 @@ static void an_cmd(volatile uint8_t *pk)
 {
     an_init();
     int ctl = pk[5], arg = pk[6];
-    if (ctl == 1) { AN->res = (uint8_t)(0x80 | (arg & 15)); }
+    if (ctl == 1) { AN->res = (uint8_t)(0x80 | (arg & 31)); }
     if (ctl == 2 && (arg == 1 || arg == 2)) { AN->demo = (uint8_t)arg; UI->dirty = D_ALL; }
     if (ctl == 3) AN->no16 = arg ? 1 : 0;
     if (ctl == 4) { AN->n_anim = AN->n_abort = AN->frames = AN->slices = AN->max_slice = AN->lag = 0; }
     pk[4] = 0xE5; pk[5] = pk[6] = pk[7] = 0;            /* a re-run of this packet only reports */
     volatile uint8_t *o = pk + 8;
     for (int i = 0; i < 56; i++) o[i] = 0;
-    o[0] = 'A'; o[1] = 'N'; o[2] = 1;                    /* version */
-    o[3] = (uint8_t)(an_enabled() | an_flip() << 1 | an_speed() << 2 | (an_cfg_ok() ? 0x80 : 0));
+    o[0] = 'A'; o[1] = 'N'; o[2] = 2;                    /* version */
+    o[3] = (uint8_t)(an_enabled() | an_flip() << 1 | an_speed() << 2 | an_vert() << 4 | (an_cfg_ok() ? 0x80 : 0));
     o[4] = AN->ok16; o[5] = AN->no16; o[6] = AN->on; o[7] = AN->sid_prev;
     uint32_t r[12] = { AN->n_anim, AN->n_abort, AN->frames, AN->slices, AN->max_slice, AN->last_work, AN->last_dur,
                        AN->fail16, AN->lag, AN->t16[0] | AN->t16[1] << 16, DT->page, DT->flush };
@@ -363,8 +415,8 @@ static void an_cmd(volatile uint8_t *pk)
 static void an_service(void)                          /* main loop: a setting sent over USB is saved here */
 {
     if (AN->magic != AN_MAGIC || !(AN->res & 0x80)) return;
-    int a = AN->res & 15; AN->res = 0;
-    an_save(!(a & 1), (a >> 1) & 1, (a >> 2) & 3);
+    int a = AN->res & 31; AN->res = 0;
+    an_save(!(a & 1), (a >> 1) & 1, (a >> 2) & 3, (a >> 4) & 1);
 }
 '''
 if __name__ == '__main__':

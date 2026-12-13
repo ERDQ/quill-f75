@@ -107,9 +107,13 @@ e.b(0x200001d6, 2); e.b(0x200001d7, 1)               # window offsets as the sto
 e.b(0x2000004d, 0); e.b(0x200000e6, 0); e.b(0x200000f5, 78); e.b(0x20000059, 0); e.b(0x2000017c, 0); e.b(0x20000152, 9)
 
 ST = UI + 0x64                                      # UI->strips
+HF = [0]
 def disp(n=1):
     for _ in range(n):
         e.b(0x20000274, 1); e.call(syms['fx_display'], count=80_000_000)
+        f = an(36, fmt='I')
+        if an(13) and f != HF[0]: frames.append((('h', an(16, fmt='h')), screen(), NI[0]))   # a sideways frame
+        HF[0] = f
         ms(ms() + 4)                                # ~2 ms of other main-loop work between calls
 def ev(x):
     e.cpu.reg_write(UC_ARM_REG_R0, x); e.call(0x107a8)
@@ -131,7 +135,15 @@ def check(name, want_dir, action):
     d = an(5)
     if d != want_dir: FAIL.append('%s: direction %d, want %d' % (name, d, want_dir))
     bad = 0; ks = []
-    for ssa, rows, _ in frames:
+    if isinstance(frames[0][0], tuple):            # sideways: new page covers s columns at the right (1) / left (2)
+        for (_, k), rows, _ in frames:
+            ks.append(k)
+            for y in range(128):
+                want = old[y][:128 - k] + new[y][:k] if d == 1 else new[y][128 - k:] + old[y][k:]
+                if rows[y] != want: bad += 1
+        LAST = 128
+    else: LAST = LINES
+    for ssa, rows, _ in (frames if LAST == LINES else ()):
         k = (LINES - ssa) % LINES if d == 1 else ssa
         if ssa == 0: k = LINES if ks else 0
         ks.append(k)
@@ -150,8 +162,8 @@ def check(name, want_dir, action):
     if bad: FAIL.append('%s: %d wrong rows over %d frames' % (name, bad, len(frames)))
     if new == old: FAIL.append('%s: page did not change' % name)
     if any(b < a for a, b in zip(ks, ks[1:])): FAIL.append('%s: k went backwards' % name)
-    if ks[-1] != LINES: FAIL.append('%s: ended at k %d' % (name, ks[-1]))
-    print('%-24s dir %d  frames %3d  slide %4.0f ms  draw work %5d us  longest slice %5d us  16-bit %d'
+    if ks[-1] != LAST: FAIL.append('%s: ended at k %d' % (name, ks[-1]))
+    print('%-34s dir %d  frames %3d  slide %4.0f ms  draw work %5d us  longest slice %5d us  16-bit %d'
           % (name, d, len(frames), (ms() - t0) / 2, an(52, fmt='I'), an(44, fmt='I'), an(7)))
     if outdir:
         from PIL import Image
@@ -170,48 +182,51 @@ def redraw():                                       # what the page looks like d
 def go(page, code):                                 # page change as the stock menu makes it, after knob event code
     pos = e.b(UI + 0x6e); e.b(UI + 0x66 + ((pos - 1) & 7), code); e.b(0x200001f9, page); ms(ms() + 10)
 
-for _ in range(40): disp()
-if frames: FAIL.append('slide on the first draw')
-ms(ms() + 3000)
-check('home -> settings', 2, lambda: ev(9))
-print('16-bit self-test %d (1 = ok), loopback words %d' % (an(7), spi['loop']))
-if an(7) != 1: FAIL.append('16-bit self-test did not pass in the model')
-del frames[:]
-for _ in range(3): ev(9)
-idle()
-if frames: FAIL.append('moving between rows slid')
-n = check('settings -> effect', 1, lambda: go(3, 12))
-if redraw() != n: FAIL.append('effect: picture after the slide differs from a plain redraw')
-del frames[:]; e.cpu.mem_write(ST, struct.pack('<H', 0x0003)); idle()
-if frames: FAIL.append('a partial redraw on the same page slid')
-n = check('effect -> settings', 2, lambda: go(2, 12))
-if redraw() != n: FAIL.append('settings: picture after the slide differs from a plain redraw')
-check('knob right -> bright', 1, lambda: go(5, 8))
-check('knob left -> settings', 2, lambda: go(2, 9))
-e.cpu.mem_write(AN + 10, b'\x01')                   # no16: byte path
-w0 = spi['words16']
-check('8-bit SPI -> colour', 1, lambda: go(4, 12))
-if spi['words16'] != w0: FAIL.append('no16 set but 16-bit frames were sent')
-e.cpu.mem_write(AN + 10, b'\x00')
-check('16-bit -> settings', 2, lambda: go(2, 12))
-check('slide to clock', 2, lambda: go(1, 12))
-# tools/anim.py demo: the same page slides in again (1.6 s)
-for d in (1, 2):
-    idle(); del frames[:]; n0 = an(28, fmt='I'); t0 = ms()
-    e.cpu.mem_write(AN + 9, bytes([d])); e.b(UI + 0x11, 0x80); idle(); disp(3)
-    print('demo %s: frames %d, %.0f ms' % ('up' if d == 1 else 'down', len(frames), (ms() - t0) / 2))
-    if an(28, fmt='I') != n0 + 1 or len(frames) < 50 or frames[-1][0] != 0: FAIL.append('demo %d did not slide to the end' % d)
-    if screen() != redraw(): FAIL.append('demo %d: final picture differs from a plain redraw' % d)
-# page change while a slide runs: the second change must win and the screen must end clean
-idle(); a0 = an(32, fmt='I'); go(3, 12); disp(4); k_mid = an(16, fmt='h'); go(2, 12); idle(); disp(5)
-print('page change mid-slide (at k %d): slides started %d, aborts %d' % (k_mid, an(28, fmt='I'), an(32, fmt='I') - a0))
-fin = screen()
-if fin != redraw(): FAIL.append('mid-slide change: final picture differs from a plain redraw')
-if lcd['scroll'] and lcd['ssa'] != 0: FAIL.append('screen left scrolled')
-# stock screen (GIF on home) takes over in the middle of a slide
-go(3, 12); disp(3); go(0x0c, 9); idle(); disp(10)
-print('stock screen mid-slide: scroll %s, start line %d, aborts %d' % (lcd['scroll'], lcd['ssa'], an(32, fmt='I') - a0))
-if lcd['scroll'] and lcd['ssa'] != 0: FAIL.append('stock screen came back on a scrolled display')
+for STYLE, cfg in (('sideways', 0xff), ('up-down', 0xb0)):
+    e.cpu.mem_write(0x906c, bytes([cfg]))
+    print('--- ' + STYLE); del frames[:]
+    for _ in range(40): disp()
+    if frames: FAIL.append('slide on the first draw')
+    ms(ms() + 3000)
+    check(STYLE + ' ' + 'home -> settings', 2, lambda: ev(9))
+    print('16-bit self-test %d (1 = ok), loopback words %d' % (an(7), spi['loop']))
+    if an(7) != 1: FAIL.append('16-bit self-test did not pass in the model')
+    del frames[:]
+    for _ in range(3): ev(9)
+    idle()
+    if frames: FAIL.append('moving between rows slid')
+    n = check(STYLE + ' ' + 'settings -> effect', 1, lambda: go(3, 12))
+    if redraw() != n: FAIL.append('effect: picture after the slide differs from a plain redraw')
+    del frames[:]; e.cpu.mem_write(ST, struct.pack('<H', 0x0003)); idle()
+    if frames: FAIL.append('a partial redraw on the same page slid')
+    n = check(STYLE + ' ' + 'effect -> settings', 2, lambda: go(2, 12))
+    if redraw() != n: FAIL.append('settings: picture after the slide differs from a plain redraw')
+    check(STYLE + ' ' + 'knob right -> bright', 1, lambda: go(5, 8))
+    check(STYLE + ' ' + 'knob left -> settings', 2, lambda: go(2, 9))
+    e.cpu.mem_write(AN + 10, b'\x01')                   # no16: byte path
+    w0 = spi['words16']
+    check(STYLE + ' ' + '8-bit SPI -> colour', 1, lambda: go(4, 12))
+    if spi['words16'] != w0: FAIL.append('no16 set but 16-bit frames were sent')
+    e.cpu.mem_write(AN + 10, b'\x00')
+    check(STYLE + ' ' + '16-bit -> settings', 2, lambda: go(2, 12))
+    check(STYLE + ' ' + 'slide to clock', 2, lambda: go(1, 12))
+    # tools/anim.py demo: the same page slides in again (1.6 s)
+    for d in (1, 2):
+        idle(); del frames[:]; n0 = an(28, fmt='I'); t0 = ms()
+        e.cpu.mem_write(AN + 9, bytes([d])); e.b(UI + 0x11, 0x80); idle(); disp(3)
+        print('demo %s %s: frames %d, %.0f ms' % (STYLE, 'up' if d == 1 else 'down', len(frames), (ms() - t0) / 2))
+        if an(28, fmt='I') != n0 + 1 or len(frames) < (10 if STYLE == 'sideways' else 50) or frames[-1][0] not in (0, ('h', 128)): FAIL.append('demo %d did not slide to the end' % d)
+        if screen() != redraw(): FAIL.append('demo %d: final picture differs from a plain redraw' % d)
+    # page change while a slide runs: the second change must win and the screen must end clean
+    idle(); a0 = an(32, fmt='I'); go(3, 12); disp(4); k_mid = an(16, fmt='h'); go(2, 12); idle(); disp(5)
+    print('page change mid-slide (at k %d): slides started %d, aborts %d' % (k_mid, an(28, fmt='I'), an(32, fmt='I') - a0))
+    fin = screen()
+    if fin != redraw(): FAIL.append('mid-slide change: final picture differs from a plain redraw')
+    if lcd['scroll'] and lcd['ssa'] != 0: FAIL.append('screen left scrolled')
+    # stock screen (GIF on home) takes over in the middle of a slide
+    go(3, 12); disp(3); go(0x0c, 9); idle(); disp(10)
+    print('stock screen mid-slide: scroll %s, start line %d, aborts %d' % (lcd['scroll'], lcd['ssa'], an(32, fmt='I') - a0))
+    if lcd['scroll'] and lcd['ssa'] != 0: FAIL.append('stock screen came back on a scrolled display')
 print('SPI RX overflows: %d, 16-bit words %d, 8-bit bytes %d' % (spi['ovf'], spi['words16'], spi['bytes8']))
 if spi['ovf']: FAIL.append('SPI RX FIFO overflow')
 print('OK' if not FAIL else 'FAIL', *FAIL, sep='\n  ')

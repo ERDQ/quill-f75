@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """v108: page slides on the screen (04 DE E5). Settings are saved in flash (byte 0x906c), the rest is RAM only.
 usage:  python3 tools/anim.py              read the state and counters
-        python3 tools/anim.py on | off     slides on / off (also: Settings > Geçiş efekti)
-        python3 tools/anim.py flip         swap the slide direction (if pages come in from the wrong side or look torn)
+        python3 tools/anim.py on | off     slides on / off (also: Settings > Geçiş efekti: Yana / Dikey / Kapalı)
+        python3 tools/anim.py side | updown  slide sideways (default) or up / down (the panel's own scroll)
+        python3 tools/anim.py flip         up / down only: swap the scroll direction (if pages come in from the wrong side
+                                           or look torn)
         python3 tools/anim.py speed N      0 normal (260 ms), 1 fast (170 ms), 2 slow (420 ms), 3 very slow (1.6 s)
         python3 tools/anim.py demo up|down slide the current page in again, slowly (1.6 s), to look at it
         python3 tools/anim.py 8bit on|off  send pixels byte by byte again (as before v108) / 16 bits at a time
@@ -26,22 +28,24 @@ def tx(ctl=0, arg=0):
     raise SystemExit('no reply (firmware without v108 anim?)')
 
 
-def cfg(o): return o[3] & 1, (o[3] >> 1) & 1, (o[3] >> 2) & 3
+def cfg(o): return o[3] & 1, (o[3] >> 1) & 1, (o[3] >> 2) & 3, (o[3] >> 4) & 1
 
 
 args = sys.argv[1:]
 o = tx()
-on, flip, speed = cfg(o)
+on, flip, speed, vert = cfg(o)
 if args:
     a = args[0]
-    if a in ('on', 'off', 'flip', 'speed'):
+    if a in ('on', 'off', 'flip', 'speed', 'side', 'updown'):
         if a == 'on': on = 1
         elif a == 'off': on = 0
         elif a == 'flip': flip ^= 1
+        elif a == 'side': on, vert = 1, 0
+        elif a == 'updown': on, vert = 1, 1
         else:
             if len(args) != 2 or args[1] not in '0123' or len(args[1]) != 1: raise SystemExit(__doc__)
             speed = int(args[1])
-        tx(1, (0 if on else 1) | flip << 1 | speed << 2)
+        tx(1, (0 if on else 1) | flip << 1 | speed << 2 | vert << 4)
         time.sleep(0.3)                              # saved by the main loop
     elif a == 'demo' and len(args) == 2 and args[1] in ('up', 'down'):
         tx(2, 1 if args[1] == 'up' else 2)
@@ -52,10 +56,10 @@ if args:
     else:
         raise SystemExit(__doc__)
     o = tx()
-on, flip, speed = cfg(o)
+on, flip, speed, vert = cfg(o)
 n_anim, n_abort, frames, slices, max_slice, work, dur, fail16, lag, t16, page, flush = struct.unpack_from('<12I', o, 8)
-print('slides: %s | direction %s | speed %d (%s) | saved in flash: %s'
-      % ('on' if on else 'off', 'flipped' if flip else 'normal', speed, ('260 ms', '170 ms', '420 ms', '1.6 s')[speed],
+print('slides: %s | %s | scroll direction %s | speed %d (%s) | saved in flash: %s'
+      % ('on' if on else 'off', 'up / down' if vert else 'sideways', 'flipped' if flip else 'normal', speed, ('260 ms', '170 ms', '420 ms', '1.6 s')[speed],
          'yes' if o[3] & 0x80 else 'no (defaults)'))
 print('16-bit pixels: %s%s' % ({0: 'not tested yet', 1: 'ok', 2: 'self-test failed, byte path used'}.get(o[4], o[4]),
                                ' (turned off: 8bit on)' if o[5] else ''))
