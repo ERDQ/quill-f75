@@ -23,7 +23,7 @@ ED['ui.c'] = [
 /* v105 lean: the lean fast tick (switch 7). Code copied to LEAN_AT (free RAM between the stock stack top 0x20002d60
    and SBUF 0x20005000), its state just below it. LN->go must hold LN_GO: random RAM after a power-on cannot turn it on,
    and lt_boot clears it on every reset. */
-typedef struct { uint32_t go, n, slow, t1, d, copied, fb, tset; uint32_t tab[45]; } ln_t;   /* tab: per column port, bit, settle */
+typedef struct { uint32_t go, n, slow, t1, d, copied, fb, tset; uint32_t tab[45]; uint32_t lpw, fbm, fbu; } ln_t;   /* tab: per column port, bit, settle */
 _Static_assert(sizeof(ln_t) <= 0x100, "ln_t runs into the lean code");
 #define LN ((volatile ln_t *)0x20004700)
 #define LN_GO 0x4C4E3035u
@@ -49,6 +49,7 @@ static void rs_cmd(volatile uint8_t *pk)""",
 """    for (int i = 0; i < 11; i++) for (int b = 0; b < 4; b++) o[8 + i * 4 + b] = (uint8_t)(r[i] >> (8 * b));
     o[6] = 3;                                            /* v105 lean: armed, copy result, lean ticks ran, ticks handed back */
     o[52] = LN->go == LN_GO; o[53] = (uint8_t)LN->copied; o[54] = LN->n != 0; o[55] = LN->fb != 0;
+    o[7] = (uint8_t)(LN->lpw > 255 ? 255 : LN->lpw);   /* v105c: LPCTRL writes the lean tick had to make */
 }
 static void rs_cmd(volatile uint8_t *pk)"""),
 # 4. the lean tick itself, the copy, and the stub in fx_ledirq
@@ -76,7 +77,15 @@ __attribute__((noinline, used, section(".text.zlean")))
    the first fast tick. Here too: LPCTRL on entry and before every return, and a flash read every few dozen
    instructions. FLT->stage 0xC0x marks how far a tick got (04 DE AB reads it after a reset). */
 #define LN_FT() ((void)*(volatile const uint16_t *)COLBIT)
-#define LN_RET(x) do { LN_FT(); *(volatile uint32_t *)0x40062000 = LP_ON; LN_FT(); return (x); } while (0)
+/* v105c: write LPCTRL only when it differs (the low half reads back: 0x0031 on the keyboard), then read flash a few
+   times. v105b wrote it on entry and again a few instructions before every return to flash, and at 16 kHz crashed
+   about once a minute, always a few instructions after the return (flash read wrong: stage C04, a pc and lr that no
+   real call makes). v106 / v106b crashed the same way at once: only the layout differed. A write, even of the same
+   value, seems to leave the flash unreliable for a moment. Normally nothing changes LPCTRL, so now there is no write. */
+#define LN_LP(v) do { if ((*(volatile uint32_t *)0x40062000 & 0xffffu) != ((v) & 0xffffu)) { \
+        *(volatile uint32_t *)0x40062000 = (v); LN_FT(); LN_FT(); LN_FT(); LN_FT(); LN_FT(); LN_FT(); LN_FT(); LN_FT(); \
+        LN->lpw++; } } while (0)
+#define LN_RET(x) do { LN_FT(); LN_LP(LP_ON); LN_FT(); return (x); } while (0)
 uint32_t lean_src(uint32_t fin)
 {
     volatile uint32_t *t = (volatile uint32_t *)0x40006000;
@@ -88,11 +97,11 @@ uint32_t lean_src(uint32_t fin)
     }
     LN_FT();
     if (RS->magic != RS_MAGIC || !RS->hs || RS->hs_led || !RS->hs_was || RS->mode != 2 || RS->variant != 0) {
-        LN->fb++; LN_FT(); return 0x80; }
+        LN->fb++; LN->fbm++; LN_FT(); return 0x80; }
     LN_FT();
     if (!UI->fast || UI->verify || UI->scan_k != 15 || UI->sh_col != 0 || LP_ON != 0x5AFA0031u) {
-        LN->fb++; LN_FT(); return 0x80; }
-    *(volatile uint32_t *)0x40062000 = 0x5AFA0031u;       /* as ramscan_src */
+        LN->fb++; LN->fbu++; LN_FT(); return 0x80; }
+    LN_LP(0x5AFA0031u);                                  /* as ramscan_src, v105c: only if it changed */
     FLT->stage = 0xC01;
     LN_FT();
     if (!(t[0xA8 / 4] & 1)) { t[0xAC / 4] = 1; LN_RET(0); }
@@ -217,6 +226,7 @@ out:
     if ((++LN->n & 3) == 0) { r |= 1; LN->slow++; }
     uint32_t t1 = ln_now(), d = t1 - t0;
     LN->t1 = t1; LN->d = d;
+    LN_FT();                                             /* v105c: the LPCTRL check made this stretch longer */
     UI->cp_isr_sum += d; UI->cp_isr_n++; if (d > UI->cp_isr_max) UI->cp_isr_max = d;
     LN_RET(r);
 }
@@ -228,7 +238,7 @@ static void lean_arm(int on)
     if (!on) return;
     const uint16_t *s = (const uint16_t *)((uint32_t)lean_src & ~1u), *e = (const uint16_t *)((uint32_t)lean_end & ~1u);
     uint32_t n = (uint32_t)((const uint8_t *)e - (const uint8_t *)s);
-    LN->n = LN->slow = LN->fb = 0; LN->tset = 0;
+    LN->n = LN->slow = LN->fb = 0; LN->tset = 0; LN->lpw = LN->fbm = LN->fbu = 0;
     if (*(volatile uint32_t *)0xe000e014 != 23999u) { LN->copied = 5; return; }
     if (e <= s || n > LEAN_MAX || ((uint32_t)s & 3)) { LN->copied = 2; return; }
     for (uint32_t i = 0; i + 1 < n / 2; i++)              /* BL / BLX imm: 0xF000-0xF7FF followed by 0xD000/0xF800 */
