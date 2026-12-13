@@ -155,7 +155,9 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    paketlerinden alınmıştır).
 
 6. İsteğe bağlı:
-   - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`
+   - Müzik bilgisi (Quickshell yoksa, `playerctl` gerekir): `python3 extras/music_bridge.py`.
+     aulad arka ışığı artık kapağın rengine göre değiştirmez. Çalan şarkının ilerlemesi Esc ve F1–F12'de
+     görünür; quill'de Lighting > "Song on the F keys" ile kapatılıp açılır.
    - Claude Code sayfası: `extras/claude-statusline.sh` dosyasını Claude Code'un `statusLine` komutu
      olarak ayarlayın (`jq` gerekir). Betik limitleri aulad'a bırakır.
 

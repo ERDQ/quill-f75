@@ -3,8 +3,8 @@
 //! Quickshell sends {"cmd": "music", "active": true, "title", "artist", "pos", "len", "paused", "cover", "bar",
 //! "color"} on every change ({"active": false} clears). The worker calls `tick()` often; it sends
 //!   04 E5 11 meta (flags, position, length, bar colour, title)   12 artist   13 palette   14 pixels 0..42   1F off
-//! and once per track the backlight colour (04 E2) = the cover's main colour, unless the keyboard's
-//! Settings > Music is off (v65 reply byte 11). The firmware counts the position itself: a refresh every 3 s.
+//! The backlight is never set from the cover (music mode is off for good). The F-key bar (meta flag 2) follows
+//! the host preference fkey_song. The firmware counts the position itself: a refresh every 3 s.
 //! Covers are fetched and converted on their own thread, so the keyboard never waits for the network.
 
 use crate::hid::pk;
@@ -31,13 +31,11 @@ pub struct Music {
     cov: Option<Cover>,
     cov_url: Option<String>,
     cov_pending: bool,
-    coloured: Option<(String, String, String)>,
     sent_on: bool,
     sent_artist: Option<String>,
     last: Option<Instant>,
     need: bool,
     retry_at: Option<Instant>,
-    pub enabled: bool,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -57,7 +55,12 @@ fn text(st: &str, n: usize) -> Vec<u8> {
 
 impl Music {
     pub fn new() -> Music {
-        Music { st: serde_json::json!({"active": false}), enabled: true, ..Default::default() }
+        Music { st: serde_json::json!({"active": false}), ..Default::default() }
+    }
+
+    /// the F-key preference changed: send the meta again so the bar follows at once
+    pub fn poke(&mut self) {
+        self.need = true;
     }
 
     pub fn update(&mut self, req: &Value) {
@@ -97,7 +100,7 @@ impl Music {
             pos += self.st_t.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0); // time since the shell's last line
         }
         let len = self.st.get("len").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as u64;
-        let bar = self.st.get("bar").and_then(|v| v.as_bool()).unwrap_or(true);
+        let bar = self.st.get("bar").and_then(|v| v.as_bool()).unwrap_or(true) && crate::prefs::fkey_song();
         let flags = (!paused as u8) | (bar as u8) << 1 | (with_cover as u8) << 2;
         let mut m = vec![];
         m.extend_from_slice(&((pos.max(0.0) * 10.0) as u64).min(65535).to_le_bytes()[..2]);
@@ -114,10 +117,9 @@ impl Music {
         if !self.active() {
             if self.sent_on && self.need {
                 if let Some(mut w) = w {
-                    if self.send(&mut w, &[(0x1F, 0, vec![])], None).unwrap_or(false) {
+                    if self.send(&mut w, &[(0x1F, 0, vec![])]).unwrap_or(false) {
                         self.sent_on = false;
                         self.sent_cover = None;
-                        self.coloured = None;
                         self.sent_artist = None;
                     }
                 }
@@ -137,11 +139,10 @@ impl Music {
         };
         let url = s(&self.st, "cover");
         let artist = s(&self.st, "artist");
-        let key = (s(&self.st, "title"), artist.clone(), url.clone());
         if self.cov_url.as_deref() != Some(url.as_str()) {
             // new song: time, title and the F-key bar first (fast), the cover once it has been fetched
             let first = [(0x12, 0, text(&artist, 48)), self.meta(false, MINT)];
-            if self.send(&mut w, &first, None).unwrap_or(false) {
+            if self.send(&mut w, &first).unwrap_or(false) {
                 self.sent_on = true;
                 self.sent_artist = Some(artist.clone());
             }
@@ -168,17 +169,11 @@ impl Music {
             pks.push((0x12, 0, text(&artist, 48)));
         }
         pks.push(self.meta(self.cov.is_some(), acc)); // last, so its position is the freshest
-        let want_colour = self.st.get("color").and_then(|v| v.as_bool()).unwrap_or(true);
-        // not while the cover is still loading: the colour is set once per track, from the cover
-        let colour = (want_colour && !self.cov_pending && self.coloured.as_ref() != Some(&key)).then_some(acc);
-        match self.send(&mut w, &pks, colour) {
+        match self.send(&mut w, &pks) {
             Ok(true) => {
                 self.sent_on = true;
                 if self.cov.is_some() {
                     self.sent_cover = Some(url);
-                }
-                if colour.is_some() && (self.enabled || w.radio()) {
-                    self.coloured = Some(key);
                 }
                 self.sent_artist = Some(artist);
                 self.need = false;
@@ -194,7 +189,6 @@ impl Music {
         self.sent_cover = None;
         self.sent_artist = None;
         self.cov_url = None;
-        self.coloured = None;
         self.need = true;
         self.retry_at = None;
     }
@@ -205,35 +199,16 @@ impl Music {
         let mut p = pk(&[0x04, 0xE5, 0, 0, sub, a5]);
         let n = data.len().min(56);
         p[8..8 + n].copy_from_slice(&data[..n]);
-        let radio = w.radio();
-        match w.cmd(&p, b"MU")? {
-            Some(r) => {
-                if !radio && r[10] >= 2 {
-                    self.enabled = r[11] != 0;
-                }
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        Ok(w.cmd(&p, b"MU")?.is_some())
     }
 
-    fn send(&mut self, w: &mut Link, pks: &[(u8, u8, Vec<u8>)], colour: Option<[u8; 3]>) -> io::Result<bool> {
+    /// never with meta flag 0x80 and never a 04 E2: the backlight stays as the user set it
+    fn send(&mut self, w: &mut Link, pks: &[(u8, u8, Vec<u8>)]) -> io::Result<bool> {
         let _l = if w.radio() { None } else { Some(crate::hid::Lock::take()?) };
-        let last = pks.len().saturating_sub(1);
-        for (i, (sub, a5, d)) in pks.iter().enumerate() {
-            // 2.4G: no 04 E2 answer and no Settings > Music byte to read; meta flag 0x80 makes v66 firmware set the
-            // backlight to the meta's bar colour itself (only when its music setting is on)
-            let a5 = if w.radio() && colour.is_some() && i == last && *sub == 0x11 { *a5 | 0x80 } else { *a5 };
-            if !self.xfer(w, *sub, a5, d)? {
+        for (sub, a5, d) in pks.iter() {
+            if !self.xfer(w, *sub, *a5, d)? {
                 eprintln!("aulad: keyboard does not answer 04 E5 (firmware older than v61?)");
                 return Ok(false);
-            }
-        }
-        if let (Some(c), Link::Cable(cw)) = (colour, &*w) {
-            if self.enabled {
-                // the cover colour goes as it is (the Python bridge did not calibrate it either)
-                let p = pk(&[0x04, 0xE2, 0, 0, c[0], c[1], c[2], 0, 0]);
-                cw.xfer(&p, 30, |r| &r[8..10] == b"CL")?;
             }
         }
         w.park()?;

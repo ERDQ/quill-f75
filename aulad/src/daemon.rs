@@ -193,7 +193,11 @@ impl Worker {
                         self.music.update(&req);
                         json!({"ok": true, "reply": req.get("id").cloned().unwrap_or(Value::Null)})
                     } else {
-                        self.request(&req)
+                        let a = self.request(&req);
+                        if req.pointer("/set/fkey_song").is_some() {
+                            self.music.poke();
+                        }
+                        a
                     };
                     let _ = tx.send(a);
                     next_poll = Instant::now();          // show the effect of the command at once

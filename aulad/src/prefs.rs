@@ -3,6 +3,7 @@
 //!                                       goes wrong cannot come back by itself); aulad can set this one again each
 //!                                       time the keyboard appears on the cable. Off unless the user turns it on.
 //!   theme: "light" | "dark" | null      look of the quill window (null: follow the desktop)
+//!   fkey_song: false | null             false: no song progress on Esc, F1..F12 (null / missing: shown)
 
 use serde_json::{json, Map, Value};
 use std::io;
@@ -36,6 +37,11 @@ pub fn scan_on_plug() -> Option<u8> {
     }
 }
 
+/// whether the playing song's progress goes on Esc, F1..F12 (on unless turned off)
+pub fn fkey_song() -> bool {
+    load().get("fkey_song").and_then(|v| v.as_bool()) != Some(false)
+}
+
 /// {"cmd": "prefs"} reads, {"cmd": "prefs", "set": {...}} changes the known keys (null removes one)
 pub fn cmd(req: &Value) -> Value {
     let mut m = load();
@@ -44,6 +50,7 @@ pub fn cmd(req: &Value) -> Value {
             let ok = match k.as_str() {
                 "scan_on_plug" => v.is_null() || matches!(v.as_str(), Some("8k" | "12k")),
                 "theme" => v.is_null() || matches!(v.as_str(), Some("light" | "dark")),
+                "fkey_song" => v.is_null() || v.is_boolean(),
                 _ => false,
             };
             if !ok {

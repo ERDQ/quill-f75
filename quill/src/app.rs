@@ -687,10 +687,13 @@ impl App {
                         }
                     });
                 });
-                theme::row(ui, false, "Music mode", "The backlight takes the colour of the album cover that is playing. Needs aulad.", |ui| {
-                    let mut music = self.settings["music"].as_bool().unwrap_or(false);
-                    if ui.add(Toggle(&mut music)).changed() {
-                        self.change(json!({"music": music}));
+                // music mode (backlight from the album cover) is off for good; only the F-key progress stays, as an option
+                theme::row(ui, false, "Song on the F keys", "Esc and F1 to F12 fill up as the playing song goes on. Needs aulad.", |ui| {
+                    let mut on = self.prefs["fkey_song"].as_bool() != Some(false);
+                    if ui.add(Toggle(&mut on)).changed() {
+                        let v = if on { Value::Null } else { json!(false) };
+                        self.prefs["fkey_song"] = v.clone();
+                        self.be.send(Tag::PrefsSet, json!({"cmd": "prefs", "set": {"fkey_song": v}}));
                     }
                 });
             });
@@ -1121,7 +1124,7 @@ impl App {
 
         theme::card(ui, |ui| {
             theme::card_head(ui, "Service", "");
-            theme::row(ui, true, "aulad running", "Keeps the clock, music colour and Claude page up to date", |ui| {
+            theme::row(ui, true, "aulad running", "Keeps the clock, the song on the F keys and the Claude page up to date", |ui| {
                 ui.label(yes(&i["daemon"]));
             });
             theme::row(ui, false, "Version", "", |ui| {
@@ -1136,7 +1139,7 @@ impl App {
 
         if self.info["daemon"] != json!(true) {
             theme::banner(ui, Kind::Info, "The aulad service is not running",
-                "Quill talks to the keyboard directly. The clock, music cover colour and Claude usage page need aulad: systemctl --user enable --now aulad");
+                "Quill talks to the keyboard directly. The clock, the song on the F keys and the Claude usage page need aulad: systemctl --user enable --now aulad");
         }
 
         theme::banner(ui, Kind::Info, "What Quill sends",
