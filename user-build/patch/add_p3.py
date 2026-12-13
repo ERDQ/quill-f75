@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v105f: three-endpoint poll probe (04 DE C3). Run inside the patch folder after add_lat.py, add_lean.py and
+"""v105f/v105g: three-endpoint poll probe (04 DE C3). Run inside the patch folder after add_lat.py, add_lean.py and
 add_fbar.py. Only adds a probe: nothing changes until the host sends 04 DE C3.
 
 Question it answers: in one 125 us window, in which order does the host controller poll 0x81, 0x84 and 0x86, and
@@ -11,6 +11,9 @@ long packet between them, two reports per 125 us) only works if 0x86 comes after
                24000 ACKs (~1 s at 8 kHz each). Needs f75_poll with eps=0x81,0x84,0x86 exp=0, aulad stopped.
   04 DE CB p   report page p: 0 counts, 1 gaps EP1 ACK -> EP4 ACK, 2 gaps EP1 ACK -> EP6 ACK, 3 gaps EP4 -> EP6;
                gaps in 8 us bins 0..127 us (u16 each).
+
+v105g: after each ACK the endpoint is handed back with EPnCTL = ACK | count only (the data stays in the USB
+SRAM), no 64 byte copy in the interrupt: rules out the keyboard's own re-arm time as the reason for low poll rates.
 
 Probe state at 0x20004400 (free RAM between the stock stack top 0x20002d60 and the lean state 0x20004700).
 ui.c comes fresh from the build commands (.pre_aurora copy), so no backup is kept. Stops without writing anything
@@ -32,10 +35,17 @@ typedef struct {
 #define P3 ((volatile p3_t *)0x20004400)
 #define P3_ON 0x50503033u
 static const uint8_t p3_zero[64] = { 0 };
-static void p3_arm(int ep)
+static void p3_arm(int ep)                               /* first arm: copies the data into the USB SRAM */
 {
     int r = ep == 1 ? EP_ARM(1, (const uint8_t *)0x200000a1, 8) : EP_ARM(ep, p3_zero, ep == 4 ? 64 : 8);
     if (r) P3->busy++;
+}
+static void p3_rearm(int ep)                             /* v105g: after an ACK the data is still in the USB SRAM: */
+{                                                        /* hand it back to the host (EPnCTL = ACK | count) without copying */
+    volatile uint32_t *ctl = (volatile uint32_t *)(0x4005c018u + 4u * (uint32_t)ep);
+    uint32_t c = *ctl;
+    if ((int32_t)c < 0 && (c >> 29) == 4) *ctl = 0xa0000000u | (ep == 4 ? 64u : 8u);
+    else P3->busy++;
 }
 static void p3_gap(int k, uint32_t from, uint32_t t)
 {
@@ -48,9 +58,9 @@ static void p3_irq(uint32_t s)
     P3->bits |= s;
     if (!(s & 0x2900)) return;
     uint32_t t = now_us() | 1;
-    if (s & 0x100) { P3->n1++; P3->t1 = t; p3_arm(1); }
-    if (s & 0x800) { P3->n4++; p3_gap(0, P3->t1, t); P3->t4 = t; p3_arm(4); }
-    if (s & 0x2000) { P3->n6++; p3_gap(1, P3->t1, t); p3_gap(2, P3->t4, t); p3_arm(6); }
+    if (s & 0x100) { P3->n1++; P3->t1 = t; p3_rearm(1); }
+    if (s & 0x800) { P3->n4++; p3_gap(0, P3->t1, t); P3->t4 = t; p3_rearm(4); }
+    if (s & 0x2000) { P3->n6++; p3_gap(1, P3->t1, t); p3_gap(2, P3->t4, t); p3_rearm(6); }
     if (P3->n1 + P3->n4 + P3->n6 >= 24000) { P3->on = 0; P3->t_end = t; }
 }
 static void p3_cmd(volatile uint8_t *pk, int op)
@@ -101,7 +111,7 @@ def main():
         t = t.replace(a, b)
     open(p, 'w').write(t)
     print('patched ui.c')
-    print('v105f p3 applied: 04 DE C3 three-endpoint poll probe')
+    print('v105g p3 applied: 04 DE C3 three-endpoint poll probe (fast re-arm)')
 
 
 if __name__ == '__main__':
