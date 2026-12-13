@@ -23,7 +23,7 @@ Description=Quill F75: 16 kHz scan when the keyboard is plugged in
 [Service]
 Type=oneshot
 User=$U
-ExecStart=/bin/sh -c 'test -e %h/.config/quill-k16.off && exit 0; sleep 2; for i in \$\$(seq 60); do pgrep -f "tools/[f]lash.py" >/dev/null && exit 0; "$DIR/venv/bin/python" "$DIR/tools/k16.py" on --settle $SETTLE && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/sh -c 'test -e "\$\$HOME/.config/quill-k16.off" && exit 0; sleep 2; for i in \$\$(seq 60); do pgrep -f "tools/[f]lash.py" >/dev/null && exit 0; "$DIR/venv/bin/python" "$DIR/tools/k16.py" on --settle $SETTLE && exit 0; sleep 1; done; exit 1'
 UNITEOF
     echo 'ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0c45", ATTR{idProduct}=="800a", TAG+="systemd", ENV{SYSTEMD_WANTS}+="quill-k16.service"' | sudo tee "$RULE" >/dev/null
     sudo systemctl daemon-reload
