@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """v108: page slides on the screen (04 DE E5). Settings are saved in flash (byte 0x906c), the rest is RAM only.
+v108c: a sideways slide composes each strip of the new page once, keeps it packed in RAM and unpacks it each frame.
 usage:  python3 tools/anim.py              read the state and counters
         python3 tools/anim.py on | off     slides on / off (also: Settings > Geçiş efekti: Yana / Dikey / Kapalı);
                                            "on" also lifts the stop that a reset during a slide sets (v108b)
@@ -64,6 +65,12 @@ if ver >= 3:                                         # v108b: reset record, slow
     at, mid = page, flush
     n_slow, sub_at = (lag >> 16) & 0xff, lag >> 24; lag &= 0xffff
     page, flush = (mid >> 16) * 100, None
+cache = None
+slowtx = 0
+if ver >= 4:
+    slowtx = o[4] >> 4; o = o[:4] + bytes([o[4] & 15]) + o[5:]                                         # v108c: strip pack (last slide)
+    cache = ((fail16 >> 8) & 0xff) * 32, (fail16 >> 16) & 0xff, fail16 >> 24
+    fail16 &= 0xff
 print('slides: %s | %s | scroll direction %s | speed %d (%s) | saved in flash: %s'
       % ('on' if on else 'off', 'up / down' if vert else 'sideways', 'flipped' if flip else 'normal', speed, ('260 ms', '170 ms', '420 ms', '1.6 s')[speed],
          'yes' if o[3] & 0x80 else 'no (defaults)'))
@@ -75,6 +82,10 @@ print('slides %d, cut short %d, frames %d, last: %d ms long, %d ms of drawing, l
 if flush is None:
     print('last plain page draw: %.1f ms' % (page / 1000))
     print('sideways slides given up (a frame took over 60 ms): %d' % n_slow)
+    if slowtx: print('fast pixel output switched off (an SPI echo byte never came): slides use the checked path')
+    if cache:
+        print('last sideways slide: %d strips sent from the packed page, %d composed again; pack up to %.1f KB of 4.8'
+              % (cache[2], cache[1], cache[0] / 1024))
     if mid & 0xff:
         print('RESETS DURING A SLIDE: %d (last: stage %#x, step %d, sideways %d, 16-bit %d, slide running %d)%s'
               % (mid & 0xff, at & 0xff, sub_at, (at >> 8) & 0xff, (at >> 16) & 0xff, at >> 24,

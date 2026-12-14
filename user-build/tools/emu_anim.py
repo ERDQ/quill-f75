@@ -97,6 +97,11 @@ BUSY16 = os.environ.get('EMU_BUSY16') == '1'
 e.cpu.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=0x40000000, end=0x4007ffff)
 e.cpu.hook_add(UC_HOOK_MEM_READ, on_read, begin=0x4001c000, end=0x4001c040)
 e.cpu.hook_add(UC_HOOK_CODE, on_code)
+POOLW = []                                          # v108c: writes to the strip pack's RAM (0x20003000..0x200044ff)
+def on_pool(cpu, acc, addr, size, value, _):        # and below it, up to the stock stack top 0x20002d60
+    if addr < 0x20003000 or not (an(4) and an(13)):
+        if len(POOLW) < 5: POOLW.append('%#x by pc %#x' % (addr, cpu.reg_read(UC_ARM_REG_PC)))
+e.cpu.hook_add(UC_HOOK_MEM_WRITE, on_pool, begin=0x20002d60, end=0x200044ff)
 e.cpu.mem_write(0xe000e014, struct.pack('<I', 23999))
 e.cpu.mem_write(0x4001c000, struct.pack('<I', 0x701))   # SPI0 as stock init leaves it: on, 8-bit frames
 
@@ -165,8 +170,11 @@ def check(name, want_dir, action):
     if new == old: FAIL.append('%s: page did not change' % name)
     if any(b < a for a, b in zip(ks, ks[1:])): FAIL.append('%s: k went backwards' % name)
     if ks[-1] != LAST: FAIL.append('%s: ended at k %d' % (name, ks[-1]))
-    print('%-34s dir %d  frames %3d  slide %4.0f ms  draw work %5d us  longest slice %5d us  16-bit %d'
-          % (name, d, len(frames), (ms() - t0) / 2, an(52, fmt='I'), an(44, fmt='I'), an(7)))
+    print('%-34s dir %d  frames %3d  slide %4.0f ms  draw work %5d us  longest slice %5d us  16-bit %d%s'
+          % (name, d, len(frames), (ms() - t0) / 2, an(52, fmt='I'), an(44, fmt='I'), an(7),
+             '  pack: %d B, strips unpacked %d, composed %d' % (an(128, fmt='H'), an(132, fmt='H'), an(134, fmt='H')) if isinstance(frames[0][0], tuple) else ''))
+    if isinstance(frames[0][0], tuple) and an(7) != 1 and an(132, fmt='H') < 16 * (len(frames) - 2):
+        FAIL.append('%s: frames did not come from the packed page' % name)
     if outdir:
         from PIL import Image
         pick = [frames[int(i * (len(frames) - 1) / 7)][1] for i in range(8)]
@@ -216,6 +224,7 @@ for STYLE, cfg in (('sideways', 0xff), ('up-down', 0xb0)):
     w0 = spi['words16']; s0 = an(88, fmt='I'); f0 = len(FAIL)
     n = check(STYLE + ' ' + '8-bit SPI -> colour', 1, lambda: go(4, 12))
     if spi['words16'] != w0: FAIL.append('no16 set but 16-bit frames were sent')
+    if STYLE == 'sideways' and an(88, fmt='I') != s0: FAIL.append('v108c: sideways colour slide given up (60 ms)')
     if an(88, fmt='I') != s0:                       # v108b: a frame ran past 60 ms here: given up, plain draw finishes
         del FAIL[f0:]
         print('  (frame over the 60 ms budget: slide given up, page drawn the plain way)')
@@ -258,6 +267,9 @@ e.cpu.mem_write(AN + 15, b'\x00')                 # anim.py on
 check('after reset, turned on again: -> settings', 2, lambda: go(2, 9))
 e.call(syms['fx_rs_boot'])
 if an(76, fmt='I') != 1: FAIL.append('a reset between slides was counted as mid-slide')
+print('writes to the pack RAM outside a sideways slide: %d' % len(POOLW), *POOLW)
+if POOLW: FAIL.append('pack RAM written outside a slide')
+if an(96 + 40, fmt='B'): FAIL.append('fast pixel output switched itself off')
 print('SPI RX overflows: %d, 16-bit words %d, 8-bit bytes %d' % (spi['ovf'], spi['words16'], spi['bytes8']))
 if spi['ovf']: FAIL.append('SPI RX FIFO overflow')
 print('OK' if not FAIL else 'FAIL', *FAIL, sep='\n  ')
