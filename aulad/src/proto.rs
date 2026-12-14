@@ -110,7 +110,9 @@ pub enum Select {
 
 pub fn select(w: &Wired, id: u32) -> io::Result<Select> {
     let m = id.saturating_sub(1) as u8;
-    if e4(w, 2, m, 0, |_| true)?.is_none() {
+    // the main loop takes the command: up to 4 x 400 ms (a busy one left the echo for > 0.4 s, which 40 quick resends
+    // did not cover: "did not answer" for a mode change that was made)
+    if w.xfer_wait(&pk(&[0x04, 0xE4, 0, 0, 2, m, 0]), 4, Duration::from_millis(400), |_| true)?.is_none() {
         return Ok(Select::NoAnswer);
     }
     // the switch happens in the firmware's main loop, not in the USB handler: give it up to 3 s

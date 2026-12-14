@@ -174,19 +174,38 @@ impl Wired {
     }
 
     /// send `pk` and read replies until `ok` accepts one (the firmware answers some commands from its main loop,
-    /// so the first reply can still be the plain echo). A reply counts only when a second read 2 ms later is the
-    /// same: at 16 kHz scan the main loop runs so slowly that a read can catch the reply half written.
+    /// so the first reply can still be the plain echo). No "two equal reads" check: the firmware runs the last
+    /// command again for every read, so replies with live fields (scan time, current mode) differ from read to read,
+    /// and such a check turned good answers into "no answer" (mode changes, settings).
     pub fn xfer(&self, pk: &[u8], tries: usize, ok: impl Fn(&[u8; 64]) -> bool) -> io::Result<Option<[u8; 64]>> {
         for _ in 0..tries {
             self.set(pk)?;
             let r = self.get()?;
             if r[1] == pk[1] && r[3] == 1 && ok(&r) {
-                sleep(Duration::from_millis(2));
-                if self.get()? == r {
-                    return Ok(Some(r));
-                }
+                return Ok(Some(r));
             }
             sleep(Duration::from_millis(5));
+        }
+        Ok(None)
+    }
+
+    /// like `xfer` for a command the main loop has to get to first: send once, then only read for up to `wait`
+    /// before sending again (`rounds` times). A busy main loop (an effect starting, a flash save) can leave the
+    /// plain echo in place for half a second; resending every few ms does not make it come sooner.
+    pub fn xfer_wait(&self, pk: &[u8], rounds: usize, wait: Duration, ok: impl Fn(&[u8; 64]) -> bool) -> io::Result<Option<[u8; 64]>> {
+        for _ in 0..rounds {
+            self.set(pk)?;
+            let end = std::time::Instant::now() + wait;
+            loop {
+                let r = self.get()?;
+                if r[1] == pk[1] && r[3] == 1 && ok(&r) {
+                    return Ok(Some(r));
+                }
+                if std::time::Instant::now() >= end {
+                    break;
+                }
+                sleep(Duration::from_millis(5));
+            }
         }
         Ok(None)
     }
