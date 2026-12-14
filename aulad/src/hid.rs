@@ -174,13 +174,17 @@ impl Wired {
     }
 
     /// send `pk` and read replies until `ok` accepts one (the firmware answers some commands from its main loop,
-    /// so the first reply can still be the plain echo)
+    /// so the first reply can still be the plain echo). A reply counts only when a second read 2 ms later is the
+    /// same: at 16 kHz scan the main loop runs so slowly that a read can catch the reply half written.
     pub fn xfer(&self, pk: &[u8], tries: usize, ok: impl Fn(&[u8; 64]) -> bool) -> io::Result<Option<[u8; 64]>> {
         for _ in 0..tries {
             self.set(pk)?;
             let r = self.get()?;
             if r[1] == pk[1] && r[3] == 1 && ok(&r) {
-                return Ok(Some(r));
+                sleep(Duration::from_millis(2));
+                if self.get()? == r {
+                    return Ok(Some(r));
+                }
             }
             sleep(Duration::from_millis(5));
         }

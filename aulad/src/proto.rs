@@ -264,6 +264,9 @@ mod tests {
         assert_eq!((p[4], p[5], p[16]), (0, 1, 2));
         assert_eq!(settings_packet(&json!({"scan": 1})).unwrap()[16], 1);
         assert!(settings_packet(&json!({"scan": "10k"})).is_err());
+        assert_eq!(settings_packet(&json!({"scan": "16k"})).unwrap()[16], 3);
+        assert_eq!(settings_packet(&json!({"scan": 3})).unwrap()[16], 3);
+        assert!(settings_packet(&json!({"scan": 4})).is_err());
         assert_eq!(settings_packet(&json!({"socd": true})).unwrap()[5], 0);
     }
 }
@@ -271,11 +274,13 @@ mod tests {
 // ---------------------------------------------------------------- v67 settings (04 D2) and latency test (04 EC)
 
 pub const CONN: [&str; 4] = ["switch", "cable", "bt", "2.4g"];
-pub const SCAN: [&str; 3] = ["4k", "8k", "12k"];
+pub const SCAN: [&str; 4] = ["4k", "8k", "12k", "16k"];
 
 /// 04 D2 packet from {"debounce": 1-30, "socd": bool, "rt": 0-6, "music": bool (v105e and later: the F-key song switch; before: music mode), "brightness": 0-5, "speed": 0-5,
-/// "latency_reset": true, "connection": "switch|cable|bt|2.4g", "scan": "4k|8k|12k"}; Err names the bad field.
-/// scan (firmware v98): 8k keeps LEDs and screen, 12k turns the LEDs off; not saved, every replug starts at 4k
+/// "latency_reset": true, "connection": "switch|cable|bt|2.4g", "scan": "4k|8k|12k|16k"}; Err names the bad field.
+/// scan (firmware v98): 8k keeps LEDs and screen, 12k turns the LEDs off; 16k (firmware v106, lean tick from RAM)
+/// also runs with the LEDs off. Not saved, every replug starts at 4k. A firmware that cannot run the speed stays
+/// where it was (v106 falls back to 12k when the lean tick does not arm): the reply's scan field says which.
 pub fn settings_packet(set: &Value) -> Result<[u8; 64], String> {
     let mut p = crate::hid::pk(&[0x04, 0xD2]);
     let mut mask = 0u8;
@@ -306,9 +311,9 @@ pub fn settings_packet(set: &Value) -> Result<[u8; 64], String> {
     }
     if let Some(c) = set.get("scan") {
         let s = c.as_str().map(str::to_lowercase).or_else(|| c.as_u64().map(|n| n.to_string())).unwrap_or_default();
-        let i = SCAN.iter().position(|x| *x == s).or_else(|| s.parse::<usize>().ok().filter(|n| *n < 3));
+        let i = SCAN.iter().position(|x| *x == s).or_else(|| s.parse::<usize>().ok().filter(|n| *n < SCAN.len()));
         p[5] = 1;
-        p[16] = i.ok_or("scan must be 4k, 8k or 12k")? as u8;
+        p[16] = i.ok_or("scan must be 4k, 8k, 12k or 16k")? as u8;
     }
     p[4] = mask;
     Ok(p)
@@ -418,6 +423,16 @@ pub fn settings(w: &Wired, set: Option<&Value>) -> io::Result<Value> {
     w.set(&pk(&[0x04, 0xE9]))?; // harmless last packet
     w.get()?;
     let mut v = settings_parse(&r, lat.as_ref());
+    // the scan speed is changed inside the command, so even the first answer shows it: a speed this firmware cannot
+    // run (16k before v106, or the lean tick did not arm) leaves the old one
+    if p[5] & 1 != 0 && r[23] != p[16] {
+        let want = SCAN.get(p[16] as usize).copied().unwrap_or("?");
+        let now = SCAN.get(r[23] as usize).copied().unwrap_or("?");
+        let hint = if want == "16k" { " (16k needs firmware v106 or later)" } else { "" };
+        v["ok"] = json!(false);
+        v["error"] = json!(format!("the keyboard stayed at {now} instead of {want}{hint}"));
+        return Ok(v);
+    }
     if late {
         // the change itself was never confirmed: only the read back shows whether it was made
         let missing = settings_not_applied(&p, &r);

@@ -945,12 +945,12 @@ impl App {
             theme::card(ui, |ui| {
                 theme::card_head(ui, "Scan rate", "The keyboard starts at 4 kHz every time it powers up (firmware v98 and later).");
                 let cur = st["scan"].as_str().unwrap_or("4k").to_string();
-                theme::row(ui, true, "Rate", "8 kHz keeps the lights and screen on. At 12 kHz the lights turn off.", |ui| {
-                    let keys = ["4k", "8k", "12k"];
+                theme::row(ui, true, "Rate", "8 kHz keeps the lights and screen on. At 12 and 16 kHz the lights turn off. 16 kHz needs firmware v106.", |ui| {
+                    let keys = ["4k", "8k", "12k", "16k"];
                     let i = keys.iter().position(|k| *k == cur);
-                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "12 kHz"], i, !self.be.busy()) {
-                        if keys[n] == "12k" {
-                            self.confirm = Some(Confirm::Scan("12k".into()));
+                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "12 kHz", "16 kHz"], i, !self.be.busy()) {
+                        if keys[n] == "12k" || keys[n] == "16k" {
+                            self.confirm = Some(Confirm::Scan(keys[n].into()));
                         } else {
                             self.change(json!({"scan": keys[n]}));
                         }
@@ -1164,11 +1164,14 @@ impl App {
                     The keyboard's own Settings menu can switch it back.", text::connection_now(id)),
                 "Switch",
             ),
-            Confirm::Scan(_) => (
-                "Switch to 12 kHz?".to_string(),
-                "At 12 kHz the lights turn off and the screen is drawn only when something changes. Unplugging the keyboard brings back 4 kHz.".to_string(),
-                "Switch to 12 kHz",
-            ),
+            Confirm::Scan(k) => {
+                let khz = k.trim_end_matches('k');
+                (
+                    format!("Switch to {khz} kHz?"),
+                    format!("At {khz} kHz the lights turn off and the screen is drawn only when something changes. Unplugging the keyboard brings back 4 kHz."),
+                    if khz == "16" { "Switch to 16 kHz" } else { "Switch to 12 kHz" },
+                )
+            }
             Confirm::Delete(s) => (
                 format!("Delete slot {}?", s + 1),
                 "The custom effect in this slot is removed from the keyboard and from the backup.".to_string(),
