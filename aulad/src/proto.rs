@@ -4,6 +4,7 @@
 use crate::hid::{pk, Wired};
 use serde_json::{json, Map, Value};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -224,6 +225,28 @@ mod test_vec;
 mod tests {
     use super::*;
     #[test]
+    fn settings_check() {
+        let reply = |scan: u8, bright: u8| {
+            let mut r = [0u8; 64];
+            r[8] = b'S';
+            r[9] = b'T';
+            r[15] = bright;
+            r[23] = scan;
+            r
+        };
+        let p = settings_packet(&json!({"scan": "12k", "brightness": 3})).unwrap();
+        assert!(settings_not_applied(&p, &reply(2, 3)).is_empty());
+        assert_eq!(settings_not_applied(&p, &reply(0, 3)), ["scan"]);
+        assert_eq!(settings_not_applied(&p, &reply(1, 0)), ["brightness", "scan"]);
+        // fields not asked for (scan, brightness) are not checked
+        let p = settings_packet(&json!({"speed": 2})).unwrap();
+        assert_eq!(settings_not_applied(&p, &reply(2, 0)), ["speed"]);
+        let mut r = reply(0, 0);
+        r[16] = 2;
+        assert!(settings_not_applied(&p, &r).is_empty());
+    }
+
+    #[test]
     fn custom_matches_python() {
         let d: Value = serde_json::from_str(test_vec::IN).unwrap();
         let b = custom_encode(&d).unwrap();
@@ -315,6 +338,53 @@ pub fn settings_parse(r: &[u8; 64], lat: Option<&[u8; 64]>) -> Value {
     v
 }
 
+/// Cable connection (`Wired::epoch`) that last answered 04 D2 with 'ST'. On that connection a missing answer means
+/// a busy keyboard, not a firmware older than v67.
+static ST_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Fields of the 04 D2 packet `p` the settled reply `r` does not show. Only fields the firmware reports back as
+/// they were sent: debounce (reported as a threshold), music (its meaning changed in v105e), connection and the
+/// latency reset are left out.
+pub fn settings_not_applied(p: &[u8; 64], r: &[u8; 64]) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    let m = p[4];
+    if m & 2 != 0 && (p[9] != 0) != (r[12] != 0) {
+        v.push("socd");
+    }
+    for (bit, k, pi, ri) in [(4u8, "rt", 10, 13), (16, "brightness", 12, 15), (32, "speed", 13, 16)] {
+        if m & bit != 0 && p[pi] != r[ri] {
+            v.push(k);
+        }
+    }
+    if p[5] & 1 != 0 && p[16] != r[23] {
+        v.push("scan");
+    }
+    v
+}
+
+/// No 'ST' to the first packet. A scan-speed change re-arms the scan timers and the RAM scan inside the command, and
+/// the main loop then runs behind the faster scan interrupt, so the answer can come late. Ask again with the read
+/// packet only (04 D2, nothing set: the change is never sent twice) for up to ~1.5 s.
+fn settings_wait(w: &Wired, ok: impl Fn(&[u8; 64]) -> bool + Copy) -> io::Result<Option<[u8; 64]>> {
+    let read = pk(&[0x04, 0xD2]);
+    for _ in 0..8 {
+        sleep(Duration::from_millis(60));
+        if let Some(r) = w.xfer(&read, 10, ok)? {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
+
+fn settings_silent(w: &Wired, why: Option<io::Error>) -> Value {
+    let error = match why {
+        Some(e) => format!("the keyboard did not answer ({e}); try again"),
+        None if ST_EPOCH.load(Ordering::Relaxed) == w.epoch => "the keyboard did not answer; try again".into(),
+        None => "firmware older than v67".into(),
+    };
+    json!({"ok": false, "error": error})
+}
+
 /// read (and change) the settings over the cable; waits until the keyboard's main loop has made the changes
 pub fn settings(w: &Wired, set: Option<&Value>) -> io::Result<Value> {
     let p = match set {
@@ -322,22 +392,46 @@ pub fn settings(w: &Wired, set: Option<&Value>) -> io::Result<Value> {
             Ok(p) => p,
             Err(e) => return Ok(json!({"ok": false, "error": e})),
         },
-        None => crate::hid::pk(&[0x04, 0xD2]),
+        None => pk(&[0x04, 0xD2]),
     };
     let ok = |r: &[u8; 64]| &r[8..10] == b"ST";
-    let Some(mut r) = w.xfer(&p, 30, ok)? else { return Ok(json!({"ok": false, "error": "firmware older than v67"})) };
-    let read = crate::hid::pk(&[0x04, 0xD2]);
+    let first = w.xfer(&p, 30, ok)?;
+    let late = first.is_none();
+    let mut r = match first {
+        Some(r) => r,
+        None => match settings_wait(w, ok) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(settings_silent(w, None)),
+            Err(e) => return Ok(settings_silent(w, Some(e))),
+        },
+    };
+    ST_EPOCH.store(w.epoch, Ordering::Relaxed);
+    let read = pk(&[0x04, 0xD2]);
     for _ in 0..20 {
         if r[19] == 0 {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        sleep(Duration::from_millis(30));
         r = w.xfer(&read, 30, ok)?.unwrap_or(r);
     }
-    let lat = w.xfer(&crate::hid::pk(&[0x04, 0xEC]), 30, |r| &r[8..10] == b"LT")?;
-    w.set(&crate::hid::pk(&[0x04, 0xE9]))?; // harmless last packet
+    let lat = w.xfer(&pk(&[0x04, 0xEC]), 30, |r| &r[8..10] == b"LT")?;
+    w.set(&pk(&[0x04, 0xE9]))?; // harmless last packet
     w.get()?;
     let mut v = settings_parse(&r, lat.as_ref());
+    if late {
+        // the change itself was never confirmed: only the read back shows whether it was made
+        let missing = settings_not_applied(&p, &r);
+        if r[19] != 0 {
+            v["ok"] = json!(false);
+            v["error"] = json!("the keyboard is still applying the change; read the settings again");
+            return Ok(v);
+        }
+        if !missing.is_empty() {
+            v["ok"] = json!(false);
+            v["error"] = json!(format!("the keyboard answered late and did not take: {}; try again", missing.join(", ")));
+            return Ok(v);
+        }
+    }
     v["ok"] = json!(true);
     Ok(v)
 }
