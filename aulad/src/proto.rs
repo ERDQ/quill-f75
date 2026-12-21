@@ -275,11 +275,11 @@ mod tests {
 
 // ---------------------------------------------------------------- v67 settings (04 D2) and latency test (04 EC)
 
-pub const CONN: [&str; 4] = ["switch", "cable", "bt", "2.4g"];
+pub const CONN: [&str; 5] = ["switch", "cable", "bt", "2.4g", "auto"];
 pub const SCAN: [&str; 4] = ["4k", "8k", "12k", "16k"];
 
 /// 04 D2 packet from {"debounce": 1-30, "socd": bool, "rt": 0-6, "music": bool (v105e and later: the F-key song switch; before: music mode), "brightness": 0-5, "speed": 0-5,
-/// "latency_reset": true, "connection": "switch|cable|bt|2.4g", "scan": "4k|8k|12k|16k"}; Err names the bad field.
+/// "latency_reset": true, "connection": "switch|cable|bt|2.4g|auto", "scan": "4k|8k|12k|16k"}; Err names the bad field.
 /// scan (firmware v98): 8k keeps LEDs and screen, 12k turns the LEDs off; 16k (firmware v106, lean tick from RAM)
 /// also runs with the LEDs off. Not saved, every replug starts at 4k. A firmware that cannot run the speed stays
 /// where it was (v106 falls back to 12k when the lean tick does not arm): the reply's scan field says which.
@@ -307,7 +307,7 @@ pub fn settings_packet(set: &Value) -> Result<[u8; 64], String> {
     }
     if let Some(c) = set.get("connection") {
         let s = c.as_str().unwrap_or("").to_lowercase();
-        let i = CONN.iter().position(|x| *x == s).ok_or("connection must be switch, cable, bt or 2.4g")?;
+        let i = CONN.iter().position(|x| *x == s).ok_or("connection must be switch, cable, bt, 2.4g or auto")?;
         mask |= 128;
         p[15] = i as u8;
     }
@@ -319,6 +319,15 @@ pub fn settings_packet(set: &Value) -> Result<[u8; 64], String> {
     }
     p[4] = mask;
     Ok(p)
+}
+
+/// firmware version text at 04 D2 reply [24..34] (v105e-p8f on: auto connection); older firmware leaves zeros -> null
+fn fw_version(b: &[u8]) -> Value {
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    match std::str::from_utf8(&b[..n]) {
+        Ok(t) if !t.is_empty() && t.bytes().all(|c| c.is_ascii_graphic()) => json!(t),
+        _ => Value::Null,
+    }
 }
 
 pub fn settings_parse(r: &[u8; 64], lat: Option<&[u8; 64]>) -> Value {
@@ -334,13 +343,19 @@ pub fn settings_parse(r: &[u8; 64], lat: Option<&[u8; 64]>) -> Value {
         "connection_now": match o[13] { 0 => "cable", 1 => "bt", 2 => "2.4g", _ => "?" },
         "switch": match o[14] { 0 => "cable", 1 => "2.4g", 2 => "bt", _ => "?" },
         "scan": SCAN.get(o[15] as usize).copied().unwrap_or("4k"),
+        "firmware": fw_version(&o[16..27]),
     });
     if let Some(l) = lat {
         let a = &l[8..];
         let u = |i: usize| u32::from_le_bytes([a[8 + i * 4], a[9 + i * 4], a[10 + i * 4], a[11 + i * 4]]);
         let hist: Vec<u16> = (0..8).map(|i| u16::from_le_bytes([a[28 + i * 2], a[29 + i * 2]])).collect();
-        v["latency"] = json!({"keys": u(0), "avg_us": u(1), "min_us": u(2), "max_us": u(3), "scan_us": u(4),
+        v["latency"] = json!({"keys": u(0), "avg_us": u(1), "min_us": u(2), "max_us": u(3), "scan_us": u(4), "measuring_s": a[5],
                               "hist": hist, "hist_ms": ["<1", "1-2", "2-3", "3-5", "5-8", "8-12", "12-20", ">=20"]});
+        if a[54] == 0xE2 {
+            let h = |i: usize| u16::from_le_bytes([a[i], a[i + 1]]);
+            let avg = u32::from_le_bytes([a[44], a[45], a[46], a[47]]);
+            v["latency"]["pc"] = json!({"avg_us": avg, "keys": h(48), "min_us": h(50), "max_us": h(52)});
+        }
     }
     v
 }
@@ -421,7 +436,11 @@ pub fn settings(w: &Wired, set: Option<&Value>) -> io::Result<Value> {
         sleep(Duration::from_millis(30));
         r = w.xfer(&read, 30, ok)?.unwrap_or(r);
     }
-    let lat = w.xfer(&pk(&[0x04, 0xEC]), 30, |r| &r[8..10] == b"LT")?;
+    // firmware r4: the latency counter runs only on request, 20 s ("latency_arm": true; also clears it)
+    let arm = set.and_then(|s| s.get("latency_arm")).and_then(|v| v.as_bool()) == Some(true);
+    // byte 7 = E2 (firmware r5): also scan -> PC over bulk (time until the host read the bulk packet)
+    let lat_pk = if arm { pk(&[0x04, 0xEC, 0, 0, 0xA5, 0, 0xA7, 0xE2]) } else { pk(&[0x04, 0xEC, 0, 0, 0, 0, 0, 0xE2]) };
+    let lat = w.xfer(&lat_pk, 30, |r| &r[8..10] == b"LT")?;
     w.set(&pk(&[0x04, 0xE9]))?; // harmless last packet
     w.get()?;
     let mut v = settings_parse(&r, lat.as_ref());

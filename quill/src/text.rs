@@ -30,7 +30,8 @@ pub const REACTIONS: [(&str, &str); 4] = [("none", "None"), ("glow", "Glow"), ("
 /// rapid trigger 0..6 as the firmware counts it
 pub const RT: [&str; 7] = ["Off", "0 ms", "0.1 ms", "0.25 ms", "0.5 ms", "1 ms", "2 ms"];
 
-pub const CONN: [(&str, &str); 4] = [("switch", "Follow switch"), ("cable", "Cable"), ("bt", "Bluetooth"), ("2.4g", "2.4G")];
+pub const CONN: [(&str, &str); 5] = [("switch", "Follow switch"), ("cable", "Cable"), ("bt", "Bluetooth"), ("2.4g", "2.4G"),
+    ("auto", "Auto")];   // auto (firmware p8f): cable while it is plugged in, else 2.4G
 
 pub const LAT_BUCKETS: [&str; 8] = ["<1", "1–2", "2–3", "3–5", "5–8", "8–12", "12–20", "20+"];
 

@@ -477,7 +477,11 @@ impl App {
     // ------------------------------------------------------------------ pages
 
     fn page_overview(&mut self, ui: &mut Ui) {
-        self.page_head(ui, "Overview", "Your AULA F75 Max with Quill firmware");
+        let sub = match self.settings["firmware"].as_str() {
+            Some(v) => format!("Your AULA F75 Max with Quill firmware {v}"),
+            None => "Your AULA F75 Max with Quill firmware".to_string(),
+        };
+        self.page_head(ui, "Overview", &sub);
         if !self.notices(ui, Needs::Any) {
             return;
         }
@@ -988,17 +992,21 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(theme::title("Key latency"));
-                    ui.label(theme::muted(ui, "From a key press to the USB report leaving the keyboard"));
+                    ui.label(theme::muted(ui, "From the key scan seeing a press to the USB report leaving the keyboard"));
                 });
+                // firmware r4: the counter runs only when asked, for 20 s (off it costs the keys nothing)
+                let left = lat["measuring_s"].as_u64().unwrap_or(0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::button(ui, true, "Reset").clicked() {
-                        self.change(json!({"latency_reset": true}));
+                    if left > 0 {
+                        ui.label(theme::muted(ui, &format!("Measuring… {left} s")));
+                    } else if theme::button(ui, true, "Measure 20 s").clicked() {
+                        self.change(json!({"latency_arm": true}));
                     }
                 });
             });
             ui.add_space(12.0);
             if lat["keys"].as_u64().unwrap_or(0) == 0 {
-                ui.label(theme::muted(ui, "Start typing to measure."));
+                ui.label(theme::muted(ui, if lat["measuring_s"].as_u64().unwrap_or(0) > 0 { "Type now." } else { "Press Measure, then type for 20 seconds." }));
                 ui.add_space(4.0);
                 return;
             }
@@ -1013,6 +1021,25 @@ impl App {
                     });
                 }
             });
+            // firmware r5: scan -> PC over bulk (until the host read the packet), and an estimate from the contact
+            let pc = &lat["pc"];
+            if pc["keys"].as_u64().unwrap_or(0) > 0 {
+                let pms = |k: &str| pc[k].as_f64().unwrap_or(0.0) / 1000.0;
+                let wait = lat["scan_us"].as_f64().unwrap_or(0.0) / 2000.0; // a contact waits half a scan pass on average
+                ui.add_space(14.0);
+                ui.label(theme::small(ui, "Scan → PC over bulk (measured: until the PC has read the packet)"));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 28.0;
+                    for (label, v) in [("Average", format!("{:.3} ms", pms("avg_us"))), ("Best", format!("{:.3} ms", pms("min_us"))),
+                        ("Worst", format!("{:.3} ms", pms("max_us"))), ("Contact → PC (estimate)", format!("{:.3} ms", pms("avg_us") + wait))] {
+                        ui.vertical(|ui| {
+                            ui.label(theme::small(ui, label));
+                            ui.label(theme::figure(v, 21.0));
+                        });
+                    }
+                });
+                ui.label(theme::muted(ui, format!("Estimate = measured average + half a scan pass ({:.3} ms). Switch travel before the contact closes cannot be measured.", wait)));
+            }
             ui.add_space(14.0);
             let hist: Vec<f32> = lat["hist"].as_array().map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default();
             bars(ui, &hist, &text::LAT_BUCKETS, p);
@@ -1095,6 +1122,9 @@ impl App {
             theme::row(ui, false, "2.4G receiver", "", |ui| { ui.label(yes(&i["dongle"])); });
             theme::row(ui, false, "Flash lock", "", |ui| { ui.label(yes(&i["flash_lock"])); });
             theme::row(ui, false, "ROM bootloader", "", |ui| { ui.label(yes(&i["rom_mode"])); });
+            let fw = self.settings["firmware"].as_str().map(str::to_string)
+                .unwrap_or_else(|| if self.settings_ok() { "older than p8f".into() } else { "—".into() });
+            theme::row(ui, false, "Firmware", "", |ui| { ui.label(fw); });
         });
     }
 
