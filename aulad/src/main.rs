@@ -13,6 +13,9 @@
 //!   aulad prefs [JSON]                 host preferences (scan_on_plug: "8k" | "12k" | "16k" | null, theme: "light" | "dark" | null)
 //!   aulad info                         flashing / ROM / cable / receiver, without touching the keyboard
 //!   aulad raw '{"cmd": ...}'          any request as JSON (still only the commands above reach the keyboard)
+//!   aulad tr [on | off]                Turkish letters for Turkish typed on the US layout (state, or turn on / off)
+//!   aulad tr test TEXT                 what typing TEXT would turn into, without touching anything
+//!   aulad tr run                       the corrector in this terminal, showing each correction (daemon stopped)
 //!
 //! Client commands go through the daemon when it runs, otherwise they open the keyboard themselves.
 //! Without the cable, color / select / battery go over the 2.4G receiver (no live state there).
@@ -27,7 +30,8 @@ use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!("usage: aulad daemon [--interval SEC] | status | battery | settings [JSON] | watch | color RRGGBB|own | select ID | modes [--lang tr|en]\n       \
-               | custom-get N | custom-set N JSON | custom-delete N | custom-restore | cpu [--reset] | clock | prefs [JSON] | info | raw JSON");
+               | custom-get N | custom-set N JSON | custom-delete N | custom-restore | cpu [--reset] | clock | prefs [JSON] | info | raw JSON\n       \
+               | tr [on|off] | tr test TEXT | tr run");
     ExitCode::from(2)
 }
 
@@ -62,6 +66,12 @@ fn request(args: &[String]) -> Option<Value> {
             Some(s) => json!({"cmd": "prefs", "set": serde_json::from_str::<Value>(s).ok()?}),
         },
         "raw" => serde_json::from_str(a(1)?).ok()?,
+        "tr" => match a(1) {
+            None | Some("status") => json!({"cmd": "trfix"}),
+            Some("on") => json!({"cmd": "prefs", "set": {"tr_fix": true}}),
+            Some("off") => json!({"cmd": "prefs", "set": {"tr_fix": false}}),
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -130,6 +140,16 @@ fn main() -> ExitCode {
             }
             let _ = std::fs::write(o, out);
             println!("{{\"accent\": \"#{:02x}{:02x}{:02x}\"}}", c.accent[0], c.accent[1], c.accent[2]);
+            return ExitCode::SUCCESS;
+        }
+        Some("tr") if matches!(args.get(1).map(String::as_str), Some("test" | "run")) => {
+            if args[1] == "test" {
+                println!("{}", aulad::trfix::test(&args[2..].join(" ")));
+            } else {
+                eprintln!("aulad: correcting in this terminal (both Shift keys pause it, Ctrl+C stops)");
+                aulad::trfix::run(true);
+                return ExitCode::FAILURE;
+            }
             return ExitCode::SUCCESS;
         }
         Some("watch") => {

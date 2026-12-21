@@ -11,4 +11,5 @@ pub mod link;
 pub mod music;
 pub mod ops;
 pub mod prefs;
+pub mod trfix;
 pub mod proto;

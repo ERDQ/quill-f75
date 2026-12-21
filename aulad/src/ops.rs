@@ -74,6 +74,7 @@ pub fn run_local(req: &Value) -> Option<Value> {
     match req.get("cmd").and_then(|v| v.as_str())? {
         "prefs" => Some(crate::prefs::cmd(req)),
         "info" => Some(info()),
+        "trfix" => Some(crate::trfix::status()),
         _ => None,
     }
 }

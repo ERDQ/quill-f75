@@ -296,6 +296,7 @@ pub fn serve(interval: Duration) -> std::io::Result<()> {
             }
         }
     });
+    crate::trfix::spawn();                              // idles unless the tr_fix preference is on
     let w = Worker { dev: None, tun: None, extras: Extras::default(), link_kind: None, watchers: vec![], last: None, interval, music: Music::new(), fetch: ftx, bat: None, bat_t: None };
     thread::spawn(move || w.run(rx));
     for s in listener.incoming() {
