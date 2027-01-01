@@ -438,7 +438,7 @@ pub fn settings(w: &Wired, set: Option<&Value>) -> io::Result<Value> {
     }
     // firmware r4: the latency counter runs only on request, 20 s ("latency_arm": true; also clears it)
     let arm = set.and_then(|s| s.get("latency_arm")).and_then(|v| v.as_bool()) == Some(true);
-    // byte 7 = E2 (firmware r5): also scan -> PC over bulk (time until the host read the bulk packet)
+    // byte 7 = E2: also scan -> PC (time until the host read the report): firmware r5 over bulk, s16 over the normal way too
     let lat_pk = if arm { pk(&[0x04, 0xEC, 0, 0, 0xA5, 0, 0xA7, 0xE2]) } else { pk(&[0x04, 0xEC, 0, 0, 0, 0, 0, 0xE2]) };
     let lat = w.xfer(&lat_pk, 30, |r| &r[8..10] == b"LT")?;
     w.set(&pk(&[0x04, 0xE9]))?; // harmless last packet

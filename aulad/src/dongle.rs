@@ -125,9 +125,96 @@ fn slow_write(took: Duration) {
     );
 }
 
+/// Quill 105e-p.. to 105e-r5b: on 2.4G every report the keyboard gets ran over other firmware data, and the keyboard
+/// then wrote radio bytes to its settings page in flash, an erase each time. Nothing goes over the radio to those.
+#[derive(Clone, PartialEq)]
+enum Fw {
+    Unknown(Option<Instant>), // when to ask (again)
+    Ok,
+    Bad(String),
+}
+static FW: std::sync::Mutex<Fw> = std::sync::Mutex::new(Fw::Unknown(None));
+
+fn fw_unsafe(v: &str) -> bool {
+    let Some(r) = v.strip_prefix("105e-") else { return false };
+    r.starts_with('p') || r.strip_prefix('r').is_some_and(|n| {
+        n.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().is_ok_and(|n| n < 6)
+    })
+}
+
+/// the version read over the cable (None: older than p8f, which never had the fault)
+pub fn fw_seen(v: Option<&str>) {
+    *FW.lock().unwrap() = match v {
+        Some(v) if fw_unsafe(v) => Fw::Bad(v.to_string()),
+        _ => Fw::Ok,
+    };
+}
+
+/// the keyboard was or is on the cable: it may have been flashed, ask again
+pub fn fw_forget() {
+    *FW.lock().unwrap() = Fw::Unknown(None);
+}
+
+/// Err = why nothing may be sent over the radio now. Asks the keyboard for its version when it is not known yet:
+/// one settings read; a keyboard that answers only the stock battery query runs a firmware without 04 D2.
+pub fn fw_check() -> io::Result<()> {
+    const ASLEEP: &str = "keyboard did not answer over 2.4G (asleep? press a key)";
+    let st = FW.lock().unwrap().clone();
+    match st {
+        Fw::Ok => return Ok(()),
+        Fw::Bad(_) => return Err(io::Error::other(
+            "this firmware damages its own settings over 2.4G: radio is off until it is updated over the cable")),
+        Fw::Unknown(Some(t)) if Instant::now() < t => return Err(io::Error::other(ASLEEP)),
+        Fw::Unknown(_) => {}
+    }
+    let r = Tunnel::open()?.ask(&crate::hid::pk(&[0x04, 0xD2]))?;
+    match r {
+        Some(r) if &r[8..10] == b"ST" => {
+            let v = crate::proto::settings_parse(&r, None);
+            fw_seen(v["firmware"].as_str());
+            if let Fw::Bad(v) = &*FW.lock().unwrap() {
+                eprintln!("aulad: firmware {v} writes radio data to its flash on 2.4G: radio off until it is updated");
+            }
+            fw_check()
+        }
+        _ if battery().is_some() => {
+            fw_seen(None);
+            Ok(())
+        }
+        _ => {
+            *FW.lock().unwrap() = Fw::Unknown(Some(Instant::now() + Duration::from_secs(30)));
+            Err(io::Error::other(ASLEEP))
+        }
+    }
+}
+
+/// lighting state of the keyboard, read over the radio
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Lighting {
+    pub mode: Option<u8>, // same numbering as the cable status (firmware mode + 1), None = per-key custom
+    pub brightness: u8,
+    pub speed: u8,
+    pub own_colour: bool,
+}
+
+/// the stock settings struct at 0x20000150: [0] colour, [2] mode, [0x11] brightness, [0x13] speed
+fn lighting_parse(b: &[u8]) -> Option<Lighting> {
+    // all zero: a firmware before v74, which answers but does not know the read
+    if b.len() < 20 || b[..20].iter().all(|&x| x == 0) || b[2] > 30 || b[0x11] > 5 || b[0x13] > 5 {
+        return None;
+    }
+    Some(Lighting { mode: (b[2] != 20).then_some(b[2] + 1), brightness: b[0x11], speed: b[0x13], own_colour: b[0] == 8 })
+}
+
+/// v74+ firmware: 04 E8 reads 27 bytes of keyboard RAM over the radio (only this address is ever asked for)
+pub fn lighting() -> Option<Lighting> {
+    let a = Tunnel::open().ok()?.ask(&crate::hid::pk(&[0x04, 0xE8, 0, 0, 0x50, 0x01, 0x00, 0x20])).ok()??;
+    lighting_parse(&a[8..35])
+}
+
 /// plain write first, then with a 0x00 report-id prefix (same fallback as the driver); nothing while resting
 fn try_write(f: &mut std::fs::File, data: &[u8]) -> bool {
-    if resting() {
+    if resting() || matches!(*FW.lock().unwrap(), Fw::Bad(_)) {
         return false;
     }
     let mut once = |d: &[u8]| {
@@ -458,6 +545,27 @@ mod tests {
         assert_eq!(commit_report(), vec::COMMIT);
         assert_eq!(battery_query(false, 64), vec::BQ64);
         assert_eq!(battery_query(true, 33), vec::BQ33ID);
+    }
+    #[test]
+    fn radio_gate_versions() {
+        for v in ["105e-p8f", "105e-p9y", "105e-r1", "105e-r5", "105e-r5b"] {
+            assert!(fw_unsafe(v), "{v}");
+        }
+        for v in ["105e-r6", "105e-r10", "105f", "106", ""] {
+            assert!(!fw_unsafe(v), "{v}");
+        }
+    }
+    #[test]
+    fn lighting_from_ram() {
+        // read from the keyboard on 2026-12-27: mode 2, brightness 5, speed 3
+        let b = [0xff, 7, 1, 1, 0, 0, 0, 1, 1, 0xff, 8, 0, 0, 0, 0, 0, 7, 5, 0xff, 3, 0x96, 0, 1, 0x40, 0x80, 0, 7];
+        assert_eq!(lighting_parse(&b), Some(Lighting { mode: Some(2), brightness: 5, speed: 3, own_colour: false }));
+        assert_eq!(lighting_parse(&[0; 27]), None);
+        let mut c = b;
+        c[2] = 20;
+        assert_eq!(lighting_parse(&c).unwrap().mode, None);
+        c[2] = 0x81;
+        assert_eq!(lighting_parse(&c), None);
     }
     #[test]
     fn tunnel_chunks() {

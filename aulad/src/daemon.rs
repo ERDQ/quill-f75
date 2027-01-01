@@ -45,6 +45,7 @@ fn open_dev(dev: &mut Option<Wired>) -> Option<&Wired> {
     if dev.as_ref().is_some_and(|d| !d.alive()) {
         eprintln!("aulad: keyboard left the cable");
         *dev = None;
+        crate::dongle::fw_forget();
         // most likely being plugged in again: a write to the 2.4G receiver now would hold up its setup
         crate::dongle::rest(Duration::from_secs(30));
     }
@@ -52,6 +53,7 @@ fn open_dev(dev: &mut Option<Wired>) -> Option<&Wired> {
         *dev = Wired::open().ok();
         if let Some(d) = dev.as_ref() {
             eprintln!("aulad: keyboard on the cable at {}", d.path.display());
+            crate::dongle::fw_forget(); // it may be flashed now: ask its version again on the radio
         }
     }
     dev.as_ref()
@@ -65,7 +67,7 @@ fn open_link<'a>(dev: &'a mut Option<Wired>, tun: &'a mut Option<dongle::Tunnel>
     if flashing() {
         return None;
     }
-    if crate::dongle::resting() {
+    if crate::dongle::resting() || !dongle::present() || dongle::fw_check().is_err() {
         return None;
     }
     if tun.as_ref().is_some_and(|t| !t.alive()) {
@@ -89,6 +91,44 @@ struct Worker {
     fetch: Sender<String>,
     bat: Option<u8>,          // 2.4G battery, read once a minute
     bat_t: Option<Instant>,
+    light: Option<dongle::Lighting>, // 2.4G: mode, brightness, speed as last read from the keyboard
+    light_t: Option<Instant>,
+    keys: Activity,
+}
+
+/// When a key was last pressed, from the input nodes (nothing is sent to the keyboard for it).
+#[derive(Default)]
+struct Activity {
+    nodes: Vec<crate::trfix::dev::Keyboard>,
+    looked: Option<Instant>,
+    last_us: u64,
+}
+
+impl Activity {
+    fn idle(&mut self) -> Duration {
+        if self.nodes.is_empty() && self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            self.nodes = crate::trfix::dev::find(false).keyboards;
+            self.looked = Some(Instant::now());
+        }
+        let mut ev = vec![];
+        let mut gone = false;
+        for k in &self.nodes {
+            gone |= k.read(&mut ev).is_err();
+        }
+        if gone {
+            self.nodes.clear();
+        }
+        self.last_us = ev.iter().map(|e| e.2).max().unwrap_or(0).max(self.last_us);
+        Duration::from_micros(crate::trfix::dev::now_us().saturating_sub(self.last_us))
+    }
+}
+
+/// Read the lighting over the radio? Every 2 s in the minute after typing (not while keys are coming: a report on
+/// the radio can hold a key back a few ms), else once a minute like the battery, so the keyboard can sleep.
+fn light_due(idle: Duration, since: Option<Duration>, answered: bool) -> bool {
+    let Some(since) = since else { return true };
+    let active = answered && idle > Duration::from_millis(400) && idle < Duration::from_secs(60);
+    since >= if active { Duration::from_millis(1900) } else { Duration::from_secs(60) }
 }
 
 impl Worker {
@@ -127,12 +167,40 @@ impl Worker {
         let st = match self.device() {
             None if flashing() => json!({"connected": false, "flashing": true}),
             None if dongle::present() => {
-                // the battery over 2.4G costs a radio round trip: once a minute
-                if !dongle::resting() && self.bat_t.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                    self.bat = dongle::battery().or(self.bat);
-                    self.bat_t = Some(Instant::now());
+                let idle = self.keys.idle();
+                let mut why = None;
+                let wanted = light_due(idle, self.light_t.map(|t| t.elapsed()), self.light.is_some());
+                let bat = self.bat_t.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+                if !dongle::resting() && (wanted || bat) {
+                    match dongle::fw_check() {
+                        Ok(()) => {
+                            // the battery over 2.4G costs a radio round trip: once a minute
+                            if bat {
+                                self.bat = dongle::battery().or(self.bat);
+                                self.bat_t = Some(Instant::now());
+                            }
+                            if wanted {
+                                self.light = dongle::lighting();
+                                self.light_t = Some(Instant::now());
+                                if let Some(l) = &self.light {
+                                    ops::sync_lighting(l);
+                                }
+                            }
+                        }
+                        Err(e) => why = Some(e.to_string()),
+                    }
                 }
-                json!({"connected": false, "dongle": true, "battery": self.bat})
+                let mut v = json!({"connected": false, "dongle": true, "battery": self.bat});
+                if let Some(l) = &self.light {
+                    v["mode"] = json!(l.mode);
+                    v["brightness"] = json!(l.brightness);
+                    v["speed"] = json!(l.speed);
+                    v["own_colour"] = json!(l.own_colour);
+                }
+                if let Some(e) = why {
+                    v["error"] = json!(e);
+                }
+                v
             }
             None => json!({"connected": false}),
             Some(w) => {
@@ -297,7 +365,7 @@ pub fn serve(interval: Duration) -> std::io::Result<()> {
         }
     });
     crate::trfix::spawn();                              // idles unless the tr_fix preference is on
-    let w = Worker { dev: None, tun: None, extras: Extras::default(), link_kind: None, watchers: vec![], last: None, interval, music: Music::new(), fetch: ftx, bat: None, bat_t: None };
+    let w = Worker { dev: None, tun: None, extras: Extras::default(), link_kind: None, watchers: vec![], last: None, interval, music: Music::new(), fetch: ftx, bat: None, bat_t: None, light: None, light_t: None, keys: Activity::default() };
     thread::spawn(move || w.run(rx));
     for s in listener.incoming() {
         match s {
@@ -309,4 +377,20 @@ pub fn serve(interval: Duration) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::light_due;
+    use std::time::Duration;
+    #[test]
+    fn radio_reads_are_rare_when_idle() {
+        let s = Duration::from_secs;
+        assert!(light_due(s(1000), None, false));                          // first look
+        assert!(light_due(s(5), Some(s(2)), true));                        // just typed
+        assert!(!light_due(Duration::from_millis(50), Some(s(2)), true));  // typing now
+        assert!(!light_due(s(300), Some(s(2)), true));                     // idle: once a minute
+        assert!(light_due(s(300), Some(s(61)), true));
+        assert!(!light_due(s(5), Some(s(2)), false));                      // no answer last time
+    }
 }

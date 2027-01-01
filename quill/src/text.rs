@@ -49,3 +49,19 @@ pub fn connection_now(id: &str) -> String {
         other => other.into(),
     }
 }
+
+/// The N of a firmware called "105e-sN"; None for the older names.
+fn s_number(firmware: Option<&str>) -> Option<u32> {
+    let (_, n) = firmware?.rsplit_once("-s")?;
+    n.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Firmware s14 and newer ("105e-s14") keeps the lights on at 16 kHz; the older ones switch them off there.
+pub fn lit_at_16k(firmware: Option<&str>) -> bool {
+    s_number(firmware).is_some_and(|n| n >= 14)
+}
+
+/// Firmware s15 and newer keeps the screen live at 16 kHz; the older ones draw it there only when something changes.
+pub fn live_screen_at_16k(firmware: Option<&str>) -> bool {
+    s_number(firmware).is_some_and(|n| n >= 15)
+}

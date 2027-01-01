@@ -230,14 +230,30 @@ fn state_get() -> Map<String, Value> {
         .and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// the dongle cannot read anything back: mode, brightness, speed, direction and colour come from aula-rgb's cache
+/// the keyboard's own mode / brightness / speed (changed with Fn or the knob on 2.4G): the next colour push repeats
+/// them, so without this it put the old ones back
+pub fn sync_lighting(l: &crate::dongle::Lighting) {
+    let st = state_get();
+    let differs = |k: &str, v: u8| st.get(k).and_then(|x| x.as_u64()) != Some(v as u64);
+    if l.mode.is_some_and(|m| differs("mode", m)) || differs("brightness", l.brightness) || differs("speed", l.speed) {
+        state_update(|o| {
+            if let Some(m) = l.mode {
+                o.insert("mode".into(), json!(m));
+            }
+            o.insert("brightness".into(), json!(l.brightness));
+            o.insert("speed".into(), json!(l.speed));
+        });
+    }
+}
+
+/// a preset report carries everything: mode, brightness, speed, direction and colour come from aula-rgb's cache
 fn dongle_led(st: &Map<String, Value>, own: bool) -> io::Result<()> {
     let g = |k: &str, def: u64, lo: u64, hi: u64| st.get(k).and_then(|v| v.as_u64()).unwrap_or(def).clamp(lo, hi) as u8;
     let colour = st.get("color").and_then(|v| v.as_u64()).unwrap_or(0xffffff) as u32 & 0xffffff;
     crate::dongle::send_led(&crate::dongle::Led {
         mode: g("mode", 1, 0, 31),
-        brightness: g("brightness", 5, 1, 5),
-        speed: g("speed", 3, 1, 5),
+        brightness: g("brightness", 5, 0, 5), // 0 = lights off: must stay off
+        speed: g("speed", 3, 0, 5),
         direction: g("direction", 0, 0, 3),
         colourful: own,
         colour: proto::calibrate(colour),
@@ -247,6 +263,7 @@ fn dongle_led(st: &Map<String, Value>, own: bool) -> io::Result<()> {
 pub fn run_dongle(req: &Value) -> io::Result<Value> {
     let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
     let _lock = Lock::take()?;
+    crate::dongle::fw_check()?;
     Ok(match cmd {
         "status" | "battery" => json!({"connected": false, "dongle": true, "battery": crate::dongle::battery()}),
         // 2.4G (v73 firmware): the keyboard answers 04 D2 over the radio too; latency stats stay cable-only

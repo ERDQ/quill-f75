@@ -949,11 +949,18 @@ impl App {
             theme::card(ui, |ui| {
                 theme::card_head(ui, "Scan rate", "The keyboard starts at 4 kHz every time it powers up (firmware v98 and later).");
                 let cur = st["scan"].as_str().unwrap_or("4k").to_string();
-                theme::row(ui, true, "Rate", "8 kHz keeps the lights and screen on. At 12 and 16 kHz the lights turn off. 16 kHz needs firmware v106.", |ui| {
-                    let keys = ["4k", "8k", "12k", "16k"];
+                let rate_note = if text::live_screen_at_16k(st["firmware"].as_str()) {
+                    "The lights and the screen stay on at every rate."
+                } else if text::lit_at_16k(st["firmware"].as_str()) {
+                    "The lights stay on at every rate. At 16 kHz the screen is drawn only when something changes."
+                } else {
+                    "8 kHz keeps the lights and screen on. At 16 kHz the lights turn off (firmware v106 and later)."
+                };
+                theme::row(ui, true, "Rate", rate_note, |ui| {
+                    let keys = ["4k", "8k", "16k"];
                     let i = keys.iter().position(|k| *k == cur);
-                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "12 kHz", "16 kHz"], i, !self.be.busy()) {
-                        if keys[n] == "12k" || keys[n] == "16k" {
+                    if let Some(n) = theme::segmented(ui, "scan", &["4 kHz", "8 kHz", "16 kHz"], i, !self.be.busy()) {
+                        if keys[n] == "16k" {
                             self.confirm = Some(Confirm::Scan(keys[n].into()));
                         } else {
                             self.change(json!({"scan": keys[n]}));
@@ -1021,13 +1028,13 @@ impl App {
                     });
                 }
             });
-            // firmware r5: scan -> PC over bulk (until the host read the packet), and an estimate from the contact
+            // firmware r5: scan -> PC over bulk, s16: over the normal way too (until the host read the report), and an estimate from the contact
             let pc = &lat["pc"];
             if pc["keys"].as_u64().unwrap_or(0) > 0 {
                 let pms = |k: &str| pc[k].as_f64().unwrap_or(0.0) / 1000.0;
                 let wait = lat["scan_us"].as_f64().unwrap_or(0.0) / 2000.0; // a contact waits half a scan pass on average
                 ui.add_space(14.0);
-                ui.label(theme::small(ui, "Scan → PC over bulk (measured: until the PC has read the packet)"));
+                ui.label(theme::small(ui, "Scan → PC (measured: until the PC has read the key)"));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 28.0;
                     for (label, v) in [("Average", format!("{:.3} ms", pms("avg_us"))), ("Best", format!("{:.3} ms", pms("min_us"))),
@@ -1198,8 +1205,13 @@ impl App {
                 let khz = k.trim_end_matches('k');
                 (
                     format!("Switch to {khz} kHz?"),
-                    format!("At {khz} kHz the lights turn off and the screen is drawn only when something changes. Unplugging the keyboard brings back 4 kHz."),
-                    if khz == "16" { "Switch to 16 kHz" } else { "Switch to 12 kHz" },
+                    if text::live_screen_at_16k(self.settings["firmware"].as_str()) {
+                        "The lights and the screen stay on. Unplugging the keyboard brings back 4 kHz.".to_owned()
+                    } else {
+                        format!("At {khz} kHz {}the screen is drawn only when something changes. Unplugging the keyboard brings back 4 kHz.",
+                            if text::lit_at_16k(self.settings["firmware"].as_str()) { "" } else { "the lights turn off and " })
+                    },
+                    "Switch to 16 kHz",
                 )
             }
             Confirm::Delete(s) => (

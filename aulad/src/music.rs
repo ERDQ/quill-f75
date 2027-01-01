@@ -134,7 +134,10 @@ impl Music {
             return;
         }
         let Some(mut w) = w else {
+            // no way to the keyboard right now (just unplugged, receiver resting, flashing): with `need` set, due()
+            // would say "now" again and the worker did nothing but this, so clients got no status line or answer
             self.last = Some(now);
+            self.retry_at = Some(now + REFRESH);
             return;
         };
         let url = s(&self.st, "cover");
@@ -179,7 +182,7 @@ impl Music {
                 self.need = false;
             }
             Ok(false) => self.retry_at = Some(now + Duration::from_secs(60)), // firmware older than v61
-            Err(_) => {}
+            Err(_) => self.retry_at = Some(Instant::now() + Duration::from_secs(1)),
         }
         self.last = Some(Instant::now());
     }
@@ -401,4 +404,20 @@ pub fn fetch(url: &str) -> Result<Cover, String> {
     let mut r = agent.get(url).call().map_err(|e| e.to_string())?;
     let b = r.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
     convert(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_link_does_not_spin() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut m = Music::new();
+        m.update(&serde_json::json!({"active": true, "title": "a", "artist": "b", "pos": 1, "len": 100}));
+        assert!(m.due().unwrap() <= Instant::now());
+        m.tick(None, &tx);
+        assert!(m.due().unwrap() > Instant::now() + Duration::from_secs(1)); // was "now" for ever
+        m.relink();
+        assert!(m.due().unwrap() <= Instant::now()); // a new link is served at once
+    }
 }
