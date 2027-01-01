@@ -1,10 +1,16 @@
 # Quill F75
 
+**English: [README.en.md](README.en.md)**
+
 AULA F75 Max klavyesi için özel yazılım (firmware), Linux servisi (`aulad`), basit bir ayar penceresi
 ve kurulum betiği.
 
-> **Bu proje Claude Opus 5.5 ile yapıldı.** Firmware analizi, yamalar, aulad, kurulum betiği ve bu belgeler
-> Anthropic'in Claude Opus 5.5 modeliyle birlikte geliştirildi.
+**Tuşa basmandan bilgisayarın tuşu almasına kadar ortalama 0,13 ms** (fabrika ayarında aynı klavyede ~15 ms). Hiç parça
+eklemeden, yalnızca yazılımla. Bu bizim ölçümümüz: 16 kHz tarama, Linux'ta 8 kHz USB sorgusu (`kmod/`), kablo. Nasıl
+ölçüldüğü ve kendin nasıl ölçebileceğin: [Gecikme](#gecikme). USB analizörün varsa ölçüp sonucu yazman çok işe yarar.
+
+> **Bu proje Claude ile yapıldı.** Firmware analizi, yamalar, aulad, kurulum betiği ve bu belgeler
+> Anthropic'in Claude Opus 5.5 ve 5.6 modelleriyle birlikte geliştirildi.
 
 ---
 
@@ -30,13 +36,14 @@ unusable. The authors and distributors accept no responsibility of any kind for 
 
 - Ekran: saat (bilgisayardan ayarlanır), çalan şarkı (kapak, ad, sanatçı, ilerleme), Claude Code
   kullanım limitleri sayfası. Ana ekranda knob ile sayfalar arasında gezilir.
-- Ekrandaki Ayarlar menüsü: debounce (anında dahil), SOCD, rapid trigger, müzik modu
-  (arka ışık kapağın rengini alır), **bağlantı seçimi** (Switch / Kablo / Bluetooth / 2.4G).
-  Bağlantı seçimi, bozuk ya da zor oynayan bir bağlantı switch'inin yerine geçer.
+- Ekrandaki Ayarlar menüsü: debounce (anında dahil), SOCD, rapid trigger, çalan şarkının F tuşlarında ilerlemesi,
+  **tarama hızı** (4 / 8 / 16 kHz), gecikme testi, küçük bir refleks oyunu, **bağlantı seçimi** (Switch / Kablo /
+  Bluetooth / 2.4G / Otomatik). Bağlantı seçimi, bozuk ya da zor oynayan bir bağlantı switch'inin yerine geçer.
 - **Fn + knob** ile LED modları ileri ve geri değişir.
-- Gerçek zamanlı tuş başına RGB ve ek LED efektleri.
-- Kabloda düşük gecikme: debounce beklemeden, tuşun ilk değişikliğinde rapor hazırlanır. Ayrıntı için
-  aşağıdaki "Gecikme" bölümüne bakın.
+- Gerçek zamanlı tuş başına RGB, ek LED efektleri ve bilgisayardan yüklenen 16 özel efekt yuvası. Pil seviyesi
+  Del, PgUp, PgDn ve End tuşlarında görünür.
+- **16 kHz tuş tarama**, ışıklar ve ekran açıkken: tuşlarda değişiklik var mı diye saniyede 16.000 kez bakılır ve
+  rapor taramanın içinden gönderilir. Debounce beklenmez, tuşun ilk değişikliğinde rapor çıkar. Ayrıntı için aşağıdaki "Gecikme" bölümüne bakın.
 - 2.4G düzeltmeleri: alıcıdan gelen veriler artık kaybolmuyor (radyo kesmesi önceliklendirildi, yapışık
   paketler ayrıştırılıyor). Tuş raporları radyoya beklemeden veriliyor. Ayarlar, müzik ve Claude sayfası 2.4G'de de çalışıyor.
 - Güvenlik: kablodan stock'a dönüş yolu korunur. Knob ile ve PCB'deki iki halkayla acil mod.
@@ -47,7 +54,7 @@ kullanımını gönderir, müzik bilgisini ekrana taşır, ayarları okur ve de�
 
 **quill (ayar penceresi, Rust)**: Quickshell'e bağlı olmayan, kendi arayüzü olan ayar programı. Durum (bağlantı, pil,
 mod, renk, tarama hızı), ışık modları ve renk, canlı önizlemeli 16 özel efekt yuvası, klavye ayarları (debounce, SOCD,
-rapid trigger, 4/8/12 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
+rapid trigger, 4/8/16 kHz tarama, bağlantı seçimi), gecikme ölçümü ve işlemci yükü (04 DF). aulad çalışıyorsa onun
 üzerinden, çalışmıyorsa klavyeyle doğrudan konuşur. Arayüz İngilizce.
 
 **gui/quill_gui.py**: eski, basit Tk penceresi (quill'in yerine hâlâ kullanılabilir).
@@ -61,8 +68,8 @@ modunda (`0c45:7140`) göründüğü sürece hiçbir şey gönderilmez.
 
 | Klasör | İçerik |
 |---|---|
-| `firmware/quill-f75-v76.qpatch` | Quill v76 yaması: yalnızca bizim baytlarımız, AULA kodu içermez |
-| `firmware/src/` | Firmware kaynakları, `make_image.py`, font üreticisi `mkfont.py` |
+| `firmware/quill-f75-s16.qpatch` | Quill s16 yaması: yalnızca bizim baytlarımız, AULA kodu içermez |
+| `firmware/src/` | Firmware kaynakları, `build.sh`, font üreticisi `mkfont.py` |
 | `installer/quill_install.py` | Kurulum betiği (stock klavyeler için) |
 | `installer/fwpatch.py` | Stock'u güncelleyiciden çıkarır, yamayı uygular |
 | `aulad/` | Servis kaynakları (Rust) |
@@ -93,7 +100,7 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    ```
 
    Stock imaj `firmware/stock-v1.10.bin` olarak saklanır. Quill imajı her seferinde bu dosya ve
-   `firmware/quill-f75-v76.qpatch` yamasından üretilip doğrulanır.
+   `firmware/quill-f75-s16.qpatch` yamasından üretilip doğrulanır.
 
 1. Klavyenin bağlantı switch'ini **kablo** konumuna alın ve klavyeyi USB kabloyla bağlayın.
 2. Firmware'i yükleyin:
@@ -104,6 +111,9 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
 
    Betik uyarıyı gösterir ve `KABUL EDIYORUM` yazmanızı ister. Klavyeyi bulur, yazılımı yazıp doğrular.
    Ardından klavyede bir tuşa basmanızı ister. 2 dakika içinde tuş basışı gelmezse stock yazılımı geri yükler.
+
+   En düşük gecikme için sonra klavyenin ekranından **Ayarlar > Tarama > 16 kHz** seçin ve `kmod/` modülünü kurun
+   (aşağıda). Klavye her açılışta 4 kHz ile başlar.
 
    - Stock'a dönmek için: `sudo python3 installer/quill_install.py --stock`
    - Klavye acil moddaysa: `sudo python3 installer/quill_install.py --rescue` ([docs/KURTARMA.md](docs/KURTARMA.md))
@@ -148,7 +158,7 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
    gönderir ve üstte bir uyarı gösterir.
 
    Tarama hızı firmware'de bilerek kaydedilmez, klavye her açılışta 4 kHz ile başlar. Performance bölümünde "Set again on
-   plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/12 kHz) yeniden ayarlar; flash
+   plug-in" açılırsa aulad, klavye kabloda göründükten 30 saniye sonra seçilen hızı (8/16 kHz) yeniden ayarlar; flash
    kilidinden sonraki 10 dakika bunu yapmaz. Ayar `~/.config/aula-f75max/quill.json` dosyasındadır.
 
    Yazı tipleri (IBM Plex Serif Medium Italic, IBM Plex Mono Regular) pencereyle birlikte gelir, ayrıca kurmak gerekmez
@@ -167,32 +177,54 @@ Gerekenler: Linux, Python 3, USB kablo. Acil mod için ayrıca `pip install pyus
 `arm-none-eabi-gcc` gerekir:
 
 ```
-cd firmware/src
-python3 make_image.py --out ../quill-f75-custom.bin
+sh firmware/src/build.sh ../quill-f75-custom.bin
 ```
 
-`make_image.py` yalnızca `firmware/stock-v1.10.bin` dosyasını okur (önce 0. adım) ve yeni bir dosya yazar.
-Hiçbir cihaza dokunmaz. Aynı kaynaklar v76 yamasının ürettiği imajı birebir üretir. Fontu yeniden üretmek için
+`build.sh` yalnızca `firmware/stock-v1.10.bin` dosyasını okur (önce 0. adım) ve yeni bir dosya yazar.
+Hiçbir cihaza dokunmaz. `make_image.py` flash'taki kodu ve yamaları, `buildhot.py` ile `embedhot.py` RAM'den çalışan
+tarama kodunu (`hot.c`, `t16.c`, `t16.S`, `t16l.S`) hazırlar. Aynı kaynaklar s16 yamasının ürettiği imajı birebir
+üretir (GCC sürümüne bağlıdır; biz arm-none-eabi-gcc 16.2.0 kullandık). Fontu yeniden üretmek için
 `python3 mkfont.py ui_font.h` (Pillow ve Inter fontu gerekir).
 
-Yeni bir yama dosyası: `python3 installer/fwpatch.py make firmware/stock-v1.10.bin YENİ.bin firmware/YENİ.qpatch`
+Yeni bir yama dosyası: `python3 installer/fwpatch.py make firmware/stock-v1.10.bin YENİ.bin firmware/YENİ.qpatch`.
+İçinde AULA'nın baytı kalmadığını kontrol etmek için: `python3 installer/fwpatch.py check firmware/YENİ.qpatch`.
 
 ## Gecikme
 
-Klavye USB'ye 12 Mbit/s (full speed) ile bağlanır ve bilgisayar onu **1000 Hz**, yani her 1 ms'de bir sorgular.
-Bu, çipin USB bağlantısının sınırıdır; hiçbir firmware bunu aşamaz. Kablodaki toplam gecikme üç parçadan oluşur
-(en iyi / ortalama / en kötü, ölçümler 8000'den fazla tuş basışından):
+Bu klavyede ölçülen değerler, kabloda, **tuşun kontağı kapandığı andan bilgisayar raporu alana kadar**:
 
-| Adım | Süre |
+| | Ortalama |
 |---|---|
-| Tarama: klavye tuşlara ~0.25 ms'de bir bakar | 0 / ~0.13 / 0.25 ms |
-| Firmware: ilk değişiklikten rapor hazır olana kadar (ölçülen) | 0.11 / 0.16 / 0.87 ms |
-| USB: bilgisayarın bir sonraki 1 ms'lik sorgusunu bekleme | 0 / ~0.5 / 1 ms |
-| **Toplam** | **~0.1 / ~0.8 / ~2.1 ms** |
+| Stock v1.10, fabrika ayarında | ~14,6 ms |
+| **Quill s16, 16 kHz tarama, 8 kHz USB (`kmod/`)** | **~0,13 ms** |
+| Quill s16, 16 kHz tarama, modülsüz (1000 Hz USB) | ~0,6 ms (hesap) |
 
-Ekrandaki ve aulad'daki "gecikme testi" yalnızca ikinci satırı ölçer, yani klavyenin kendi içindeki süreyi.
-Bilgisayara ulaşma süresi bunun üzerine eklenir. Stock firmware debounce için birkaç tarama bekler; Quill'in
-kazancı ilk iki satırdadır.
+Quill'in 0,13 ms'si dört parçadan oluşur (ışıklar ve ekran açık, 201 gerçek tuş basışı, 2027-01-01):
+
+| Adım | Ortalama | Nereden |
+|---|---|---|
+| Sıradaki taramayı bekleme (62,5 µs'lik turun yarısı) | 31 µs | hesap |
+| Taramanın başından zaman damgasına | 7 µs | simülatör |
+| Zaman damgasından rapor USB donanımına yazılana kadar | 14 µs | klavyenin saati |
+| Bilgisayar raporu alıp onaylayana (ACK) kadar | 79 µs | klavyenin saati |
+
+Klavyenin kendi ölçtüğü kısım (son iki satır) ortalama 93, en kısa 24, en uzun 266 µs. Stock'un 14,6 ms'si de aynı
+klavyede, stock yazılıma yalnızca ölçüm eklenerek bulundu: klavyenin içinde ortalama 12,7 ms (181 basış, 11,3–23,8),
+üstüne ~1,4 ms tarama beklemesi ve ~0,5 ms USB.
+
+**Sayılar bağımsız bir cihazla doğrulanmadı.** Süreyi klavye kendi saatiyle ölçer: başlangıç, basışın ilk görüldüğü
+taramanın zaman damgası; bitiş, `0x81` uç noktasındaki raporu bilgisayarın onaylamasıyla gelen USB kesmesi.
+Tuşun kontağa kadar olan yolu ve onaydan sonra işletim sisteminde geçen süre dahil değildir.
+
+Kendin denemek için: quill'de **Performance > Measure 20 s**, sonra 20 saniye yaz ("Scan → PC" satırı). Ya da:
+
+```
+aulad settings '{"latency_arm":true}'     # 20 saniye yaz
+aulad settings                            # latency.pc: keys, avg_us, min_us, max_us
+```
+
+USB analizörü ya da mantık analizörü olanlar için: başlangıç tuşun iki ucunun birleştiği an, bitiş `0x81` IN paketinin
+ACK'i. Sonucu bir issue olarak yazarsan buraya ekleriz, bizimkinden kötü çıksa da.
 
 ## 1000 Hz'in üstü: `kmod/` (deneysel)
 
@@ -216,8 +248,8 @@ sudo cat /sys/kernel/debug/usb/xhci/*/devices/*/ep-context | grep "Type Int"
 ```
 
 Tuş takılırsa ya da `dmesg`'de klavye sürekli `reset` oluyorsa `--remove` çalıştırın. 8 kHz'de USB beklemesi
-ortalama ~0.06 ms'ye iner (1 kHz'de 0.5 ms); klavye tuşları ~0.25 ms'de bir taradığı için 8 kHz'in 4 kHz'e
-ek kazancı küçüktür.
+ortalama ~0.06 ms'ye iner (1 kHz'de 0.5 ms). Klavyeyi de 16 kHz taramaya alın; 4 kHz taramada tuşun taranmayı
+beklemesi tek başına ortalama 0.13 ms sürer.
 
 ## Türkçe karakter düzeltme (`aulad tr`, deneysel)
 
@@ -259,5 +291,9 @@ AULA, AULA'nın ticari markasıdır. Bu proje AULA ile bağlantılı değildir v
 
 - 2.4G kabloya yetişemez; seri hat, radyo modülü ve alıcı ek gecikme ekler. Kapak fotoğrafı 2.4G'de 8–9 sn sürer.
 - aulad'ın gecikme testi yalnızca kabloda çalışır (ekrandaki gecikme sayfası 2.4G'de de çalışır).
-- Her flaşta klavyenin ayar sayfası (bağlantı seçimi dahil) varsayılana döner.
+- Her flaşta klavyenin ayar sayfası (bağlantı seçimi ve refleks oyununun rekoru dahil) varsayılana döner.
+- 4 ve 8 kHz taramada, bilgisayar bir raporu henüz almadan basılan ikinci tuş bazen ana döngüyü bekler
+  (simülatörde 8–60 ms). 16 kHz'de bu yoktur.
+- Bu sürüm Inter fontuyla derlendi ve simülatörde denendi. Gerçek klavyede denenen, yazı tipi ve bağlantının varsayılan
+  ayarı dışında aynı olan derlemedir; tuş tarama kodu ikisinde bayt bayt aynıdır.
 - Bluetooth yolu ayrıca test edilmedi.

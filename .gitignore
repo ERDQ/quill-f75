@@ -1,9 +1,13 @@
 aulad/target/
-firmware/src/fx.elf
-firmware/src/fx.bin
+# everything build.sh makes (hot_tab.h and hooks.c hold tables read from the stock image)
+firmware/src/*.elf
+firmware/src/*.bin
 firmware/src/hooks.c
+firmware/src/hot_tab.h
+firmware/src/t16_fl.h
 __pycache__/
 *.pyc
 # AULA's stock firmware and every image built from it stay out of the repository (see README)
 firmware/*.bin
 quill/target/
+*.pre_*

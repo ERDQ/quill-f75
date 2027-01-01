@@ -12,7 +12,8 @@
    0x4b62 now goes to fx_rf: reports E0 / E1 are ours, everything else stays stock.
      E0 off len data[29]   : copy len (<= 29) bytes to the tunnel buffer at off (< 64)
      E1 len sum            : run the tunnel buffer as a cable packet (len bytes, sum = their byte sum): D0, D1, E5 */
-#define HX_MAGIC 0x48583032u                       /* v75: bump whenever hx_t grows (new fields were never zeroed) */
+#define FW_VERSION "105e-s16\0\0\0"                /* p8f: shown by aulad / Quickshell; max 11 chars */
+#define HX_MAGIC 0x48583034u                       /* v75: bump whenever hx_t grows (new fields were never zeroed) */
 typedef struct {
     uint32_t magic;
     uint8_t tun[64];
@@ -28,13 +29,17 @@ typedef struct {
     uint32_t conn_t;
     uint8_t ring[8][7];                             /* v68: first bytes of the last 2.4G frames: sum ok, f[1..6] */
     uint8_t rpos;
-    uint8_t xpos;                                   /* v71: raw receive log, every buffer longer than 12 bytes */
-    uint8_t xlog[4][44];                            /* [0] = length, [1] = frame offset found + 1, [2..43] = bytes */
-    uint32_t xcount, xfound, xmoved;
+    /* r6: the v71 raw receive log xlog[4][44] is gone: with it hx_t was 0x19c bytes and ran over LT (0x20006f00) and
+       E2E (0x20006f80). On 2.4G every long radio buffer landed in LT, LT->qn (a lighting save is waiting) became
+       non-zero and lt_service wrote 20 bytes of radio data to flash page 0x8000, an erase each time. */
+    uint32_t xcount, xfound, xmoved;                /* buffers longer than 12 bytes, with a frame, frame moved */
+    uint32_t led_glued;                             /* r6: Caps / lock states taken from glued status messages */
     /* v74: 2.4G key latency = key report built (fx_after_key) -> handed to the radio module by stock 0x45e4 */
     uint32_t rk_t, rk_n, rk_sum, rk_max, rk_fast, rk_busy;
     uint16_t rk_hist[6];                            /* <0.25, 0.25-0.5, 0.5-1, 1-2, 2-5, >=5 ms */
+    uint8_t scan_wl;                                /* p8f: scan mode + 1 to bring back when the cable returns (0 = none) */
 } hx_t;
+_Static_assert(sizeof(hx_t) <= 0x100, "hx_t runs into LT");
 #define HX ((hx_t *)0x20006e00)
 #define TICKS_S 2000u                               /* UI->ms runs at 2 kHz */
 
@@ -63,13 +68,16 @@ static int clock_set(volatile uint8_t *pk)
     return 1;
 }
 
-/* ---- v67: connection without the slide switch (its lever is broken) ----
+/* ---- v67: connection without the slide switch (also for a broken lever) ----
    Stock reads the switch in two places: at boot (0x2024, pins sampled until stable) and in its poll 0x20a4, which on
    a change does the whole USB / BT / 2.4G hand-over itself. Both pin reads now come from fx_sw: the saved choice
    (0x906a: F1 cable, F2 Bluetooth, F3 2.4G, anything else = the switch) or else the real pins. Bits as stock:
    bit0 = 2.4G (P0.10 low), bit1 = BT (P2.2 low), none = cable. No RAM is used: it runs before our init. */
 #define SAVED_CONN (*(const volatile uint8_t *)0x906a)
-static int conn_saved(void) { uint8_t b = SAVED_CONN; return b >= 0xF1 && b <= 0xF3 ? b - 0xF0 : 0; }
+static int conn_saved(void) { uint8_t b = SAVED_CONN; return b >= 0xF1 && b <= 0xF4 ? b - 0xF0 : 0; }
+/* p8f: 'Auto' (F4): cable when USB power is present, else 2.4G. Stock's charge detect 0x2184 reads the same pin:
+   P2.17 low = cable plugged in (it sets 0x20000059 from it). Read raw here; stock poll 0x20a4 debounces 20 polls. */
+static int cable_in(void) { return !(*(volatile uint32_t *)0x40046000 & (1u << 17)); }
 static uint32_t sw_pins(void)
 {
     uint32_t r = 0;
@@ -80,23 +88,24 @@ static uint32_t sw_pins(void)
 __attribute__((used)) uint32_t fx_sw(void)
 {
     int c = conn_saved();
+    if (c == 4) return cable_in() ? 0 : 1;
     return c == 1 ? 0 : c == 2 ? 2 : c == 3 ? 1 : sw_pins();
 }
-static void conn_save(int c)                        /* 0 switch, 1 cable, 2 BT, 3 2.4G */
+static void conn_save(int c)                        /* 0 switch, 1 cable, 2 BT, 3 2.4G, 4 auto (p8f) */
 {
-    uint8_t b = c >= 1 && c <= 3 ? (uint8_t)(0xF0 + c) : 0x00;
+    uint8_t b = c >= 1 && c <= 4 ? (uint8_t)(0xF0 + c) : 0x00;
     if (SAVED_CONN != b) fx_flashw(0x9000, &b, 0x6a, 1);
 }
 static const char *conn_name(int c)
 {
-    return c == 1 ? T("Kablo", "Cable") : c == 2 ? "Bluetooth" : c == 3 ? "2.4G" : "Switch";
+    return c == 1 ? T("Kablo", "Cable") : c == 2 ? "Bluetooth" : c == 3 ? "2.4G" : c == 4 ? T("Otomatik", "Auto") : "Switch";
 }
 static int conn_shown(void) { return HX->magic == HX_MAGIC && HX->conn_pend ? HX->conn_pend - 1 : conn_saved(); }
 static int conn_pending(void) { return HX->magic == HX_MAGIC ? HX->conn_pend : 0; }
 static void conn_press(void)                        /* screen menu: each press = next choice, saved 1.5 s later */
 {
     hx_init();
-    HX->conn_pend = (uint8_t)((conn_shown() + 1) % 4 + 1);
+    HX->conn_pend = (uint8_t)((conn_shown() + 1) % 5 + 1);
     HX->conn_t = UI->ms;
     UI->dirty = D_ALL;
 }
@@ -105,9 +114,12 @@ static void conn_press(void)                        /* screen menu: each press =
    04 D2 mask: [4] bits of the fields to change, values at [8..]:
      bit0 [8] debounce threshold 1..30 (1 = instant)   bit1 [9] SOCD 0/1   bit2 [10] rapid trigger 0..6
      bit3 [11] music card 0/1   bit4 [12] brightness 0..5   bit5 [13] speed 0..5   bit6 latency test reset
-     bit7 [15] connection 0 switch, 1 cable, 2 Bluetooth, 3 2.4G
+     bit7 [15] connection 0 switch, 1 cable, 2 Bluetooth, 3 2.4G, 4 auto (cable if plugged in, else 2.4G)
+   v98: [5] second mask: bit0 [16] scan speed 0 = 4 kHz, 1 = 8 kHz with LEDs, 2 = 12 kHz LEDs off (not saved),
+     v106: 3 = 16 kHz LEDs off (lean tick from RAM, not saved)
    reply [8..]: 'S' 'T' 1 debounce socd rt music brightness speed, [17..18] scan pass us (debounce in ms), [19] pending,
-     [20] connection choice, [21] connection now (0 cable, 1 BT, 2 2.4G), [22] switch position (fx_sw bits)
+     [20] connection choice, [21] connection now (0 cable, 1 BT, 2 2.4G), [22] switch position (fx_sw bits),
+     [23] scan speed (v98)
    The changes are made in the main loop (flash writes, stock brightness / speed code), so a read right after a
    write can still show the old values: [19] = changes still waiting. */
 #define BRIGHT (*(volatile uint8_t *)0x20000161)
@@ -115,10 +127,12 @@ static void conn_press(void)                        /* screen menu: each press =
 static void set_report(volatile uint8_t *o)
 {
     o[0] = 'S'; o[1] = 'T'; o[2] = 1;
-    o[3] = (uint8_t)db_thr(); o[4] = UI->socd; o[5] = UI->rt; o[6] = (uint8_t)mus_enabled();
+    o[3] = (uint8_t)db_thr(); o[4] = UI->socd; o[5] = UI->rt; o[6] = (uint8_t)fbar_enabled();   /* v105e: F-key song */
     o[7] = BRIGHT; o[8] = SPEED; o[9] = (uint8_t)UI->scan_avg; o[10] = (uint8_t)(UI->scan_avg >> 8);
     o[11] = HX->set_mask;
     o[12] = (uint8_t)conn_shown(); o[13] = *(volatile uint8_t *)0x200000e6; o[14] = (uint8_t)sw_pins();
+    o[15] = (uint8_t)scan_mode();
+    for (int i = 0; i < 11; i++) o[16 + i] = (uint8_t)FW_VERSION[i];   /* p8f: [24..34] firmware version, NUL padded (fits the 2.4G reply) */
 }
 static void set_cmd(volatile uint8_t *pk)
 {
@@ -127,6 +141,7 @@ static void set_cmd(volatile uint8_t *pk)
     for (int i = 0; i < 7; i++) if (m & (1 << i)) HX->set_v[i] = pk[8 + i];
     if (m & 0x80) HX->set_v[7] = pk[15];
     HX->set_mask |= m;
+    if (pk[5] & 1) scan_mode_set(pk[16]);           /* v98: at once, no flash write */
     for (int i = 4; i < 64; i++) pk[i] = 0;
     set_report(pk + 8);
 }
@@ -144,15 +159,42 @@ static void db_set(int v)
    short UART handler (IRQ8) stays at 0, so it can cut in. Cortex-M0: word access only. */
 #define NVIC_IPR(i) (*(volatile uint32_t *)(0xe000e400 + 4 * (i)))
 #define SCB_SHPR3 (*(volatile uint32_t *)0xe000ed20)
+/* v104 lat 4 (04 DE D5 bit 1): USB (IRQ1) one level under the key scan / LED rows (IRQ19, 0x40), so a scan tick
+   never waits for the USB handler; bit 3 also puts every other interrupt and SysTick under USB (0xc0). UART stays 0.
+   Both off: the v72 table above. Checked every main loop, so switching takes effect at once. */
 static void irq_prio(void)
 {
-    if (NVIC_IPR(2) == 0x40404000u) return;
-    for (int i = 0; i < 8; i++) NVIC_IPR(i) = i == 2 ? 0x40404000u : 0x40404040u;   /* IRQ8 = byte 0 of IPR2 */
-    SCB_SHPR3 = (SCB_SHPR3 & 0x00ffffffu) | 0x40000000u;                              /* SysTick */
+    int f = lt_on(LT_PRIO), f2 = f && lt_on(LT_PRIO2);
+    uint32_t b = f2 ? 0xc0u : 0x40u, u = f ? 0x80u : 0x40u;
+    if (*(volatile uint32_t *)0x20004500 == 0x51353035u) u = 0;   /* p8m: bulk probe running (Q5->on): USB above the scan IRQ */
+    if (LN->go == LN_GO) u = 0;   /* p9c: 16 kHz fast path: the tick must never cut into the USB handler (it sends reports) */
+    if (*(volatile uint32_t *)0x20004200 == 0x484f5432u && u > 0x40u) u = 0x40u;     /* s5: the RAM key path sends reports from the tick at 8 kHz too */
+    uint32_t all = b * 0x01010101u;
+    uint32_t i0 = (all & ~0x0000ff00u) | u << 8;                 /* IRQ1 = USB */
+    uint32_t i2 = all & ~0x000000ffu;                            /* IRQ8 = UART: 0 */
+    uint32_t i4 = (all & ~0xff000000u) | 0x40u << 24;            /* IRQ19 = LED rows + key scan */
+    if (NVIC_IPR(0) == i0 && NVIC_IPR(2) == i2 && NVIC_IPR(4) == i4 && (SCB_SHPR3 >> 24) == b) return;
+    for (int i = 0; i < 8; i++) NVIC_IPR(i) = i == 0 ? i0 : i == 2 ? i2 : i == 4 ? i4 : all;
+    SCB_SHPR3 = (SCB_SHPR3 & 0x00ffffffu) | b << 24;            /* SysTick */
 }
+/* p8f: 8 kHz / 12 kHz scan only on the cable. On 2.4G / BT the radio link is far slower than 4 kHz anyway, and the
+   fast RAM scan (flash accelerator off, IRQ 60-75 %) starved the main loop: the radio module's Caps Lock state
+   messages were missed, so the Caps LED went wrong. Wireless -> back to 4 kHz and remember the choice; cable ->
+   restore it. A fast mode chosen while wireless is remembered the same way. */
+static void scan_conn(void)
+{
+    hx_init();
+    if (CONN != 0) { int m = scan_mode(); if (m) { HX->scan_wl = (uint8_t)(m + 1); scan_mode_set(0); } }
+    else if (HX->scan_wl) { int m = HX->scan_wl - 1; HX->scan_wl = 0; scan_mode_set(m); }
+}
+static void ram_auto(void);                              /* s9, ui.c */
 static void hx_service(void)                        /* main loop (fx_menutask) */
 {
     irq_prio();
+    lt_service();                                   /* v104 lat 5: the held lighting save */
+    scan_conn();
+    ram_auto();                                          /* s9 */
+    LN->hb = UI->ms;                                /* p8i: main loop heartbeat for the 16 kHz watchdog feed */
     if (HX->magic != HX_MAGIC) return;
     if (HX->conn_pend && UI->ms - HX->conn_t > 3000u) { conn_save(HX->conn_pend - 1); HX->conn_pend = 0; UI->dirty = D_ALL; }
     if (!HX->set_mask) return;
@@ -165,7 +207,7 @@ static void hx_service(void)                        /* main loop (fx_menutask) *
     if ((m & 16) && v[4] <= 5) { BRIGHT = v[4]; MENU8(0xa) = v[4]; ((void (*)(void))(0xb000 | 1))(); }
     if ((m & 32) && v[5] <= 5) { SPEED = v[5]; MENU8(0xb) = v[5]; S[4] = 1; }
     if (m & 64) lat_reset();
-    if ((m & 128) && v[7] <= 3) { HX->conn_pend = 0; conn_save(v[7]); }
+    if ((m & 128) && v[7] <= 4) { HX->conn_pend = 0; conn_save(v[7]); }
     if (m & 48) ((void (*)(void))(0xded4 | 1))();   /* stock: save the lighting settings */
     UI->dirty = D_ALL;
 }
@@ -226,14 +268,37 @@ static void fx_rxlen_c(void)
         for (int i = 0; i < 33; i++) t = (uint8_t)(t + f[k + i]);
         if (t == f[k + 33]) at = (int)k;
     }
-    if (n > 12) {
-        uint8_t *g = HX->xlog[HX->xpos++ & 3];
-        g[0] = (uint8_t)n; g[1] = (uint8_t)(at + 1);
-        for (int i = 0; i < 42; i++) g[2 + i] = f[i];
-        HX->xcount++;
-    }
+    if (n > 12) HX->xcount++;
     if (at >= 0) HX->xfound++;
     if (at > 0) { for (int i = 0; i < 34; i++) f[i] = f[at + i]; HX->xmoved++; }
+}
+/* r6: Caps Lock over 2.4G. The radio module reports the host's lock state once per change as a 3-byte status message
+   5A <leds> <sum>. Stock handles only the last message of a buffer (6 / 9 / 12 bytes: it drops the first ones) and
+   fx_rxlen drops what is glued to a 34-byte frame, so a Caps change could get lost and the light stayed wrong until
+   the next one. Before stock 0x45e4 looks at a waiting buffer (0x2000027a), walk it from the start: whole status
+   messages and whole frames only, stop at anything else, and take every 5A state (the last one wins, as in stock:
+   0x4a3e, values 0..7 to 0x20001308). The buffer itself is not changed. */
+#define RX_READY (*(volatile uint8_t *)0x2000027a)
+#define RF_LEDS  (*(volatile uint8_t *)0x20001308)
+static void rf_leds(void)
+{
+    unsigned n = *RX_LEN, k = 0;
+    if (!RX_READY || n <= 3 || CONN != 2) return;
+    if (n > 64) n = 64;
+    volatile uint8_t *f = RF_FRAME;
+    while (k + 3 <= n) {
+        if (f[k] == 0x81) {
+            uint8_t t = 0;
+            if (k + 34 > n) return;
+            for (int i = 0; i < 33; i++) t = (uint8_t)(t + f[k + i]);
+            if (t != f[k + 33]) return;
+            k += 34;
+            continue;
+        }
+        if ((uint8_t)(f[k] + f[k + 1]) != f[k + 2] && !(f[k] == 0x61 && f[k + 1] == 0x0d && f[k + 2] == 0x0a)) return;
+        if (f[k] == 0x5a && f[k + 1] < 8) { RF_LEDS = f[k + 1]; HX->led_glued++; }
+        k += 3;
+    }
 }
 /* the stock code after the patch needs r1 = 0x20000277: a 64-bit return value comes back in r0:r1 */
 __attribute__((used)) uint64_t fx_rxlen(void)

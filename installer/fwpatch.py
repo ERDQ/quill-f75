@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Quill F75 firmware patch: builds the Quill image from the user's own copy of AULA's stock v1.10 firmware.
 
-The repository carries no AULA code: firmware/quill-f75-v76.qpatch holds only the bytes Quill changes. The stock
-image comes from AULA's own Windows firmware updater for the F75 Max ("F75MAX firmware.exe"), which embeds it as
+The repository carries no AULA code: firmware/quill-f75-s16.qpatch holds only the bytes Quill changes, and where Quill's
+own part needs a table of the stock firmware it only says where in your stock image to copy it from. The stock image comes from AULA's own Windows firmware updater for the F75 Max ("F75MAX firmware.exe"), which embeds it as
 resource RCDATA 4000; the community Fn / Right-Ctrl fixed updater works too (its two-byte change is undone).
 
     python3 installer/fwpatch.py stock UPDATER.exe|IMAGE.bin      check it and save it as firmware/stock-v1.10.bin
-    python3 installer/fwpatch.py build                            stock + patch -> firmware/quill-f75-v76.bin
+    python3 installer/fwpatch.py build                            stock + patch -> firmware/quill-f75-s16.bin
     python3 installer/fwpatch.py make STOCK.bin QUILL.bin OUT     (maintainers) write a new patch file
+    python3 installer/fwpatch.py check PATCH                      no piece of the stock image in the patch file?
 
-Patch file: "QPF1", sha256(stock), sha256(result), then zlib of runs (u32 offset, u32 length, bytes).
+Patch file: "QPF2", sha256(stock), sha256(result), then zlib of runs (u32 offset, u32 length, bytes); a length with the
+top bit set is a copy: (u32 offset, u32 length | 1 << 31, u32 offset in the stock image). "QPF1" has no copies.
 """
 import hashlib, os, struct, sys, zlib
 
@@ -17,9 +19,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.normpath(os.path.join(HERE, '..', 'firmware'))
 STOCK_SHA = 'a7d458754f3cc3aed7c8956f854148e081bc63f524da230a8ea8d3b3b3a4b5e9'
 STOCK_FILE = os.path.join(FW_DIR, 'stock-v1.10.bin')
-QUILL_FILE = os.path.join(FW_DIR, 'quill-f75-v76.bin')
-PATCH_FILE = os.path.join(FW_DIR, 'quill-f75-v76.qpatch')
+QUILL_FILE = os.path.join(FW_DIR, 'quill-f75-s16.bin')
+PATCH_FILE = os.path.join(FW_DIR, 'quill-f75-s16.qpatch')
 SIZE = 0x40000
+COPY = 1 << 31
+MIN_COPY = 8                                                # equal pieces from this length on are copied, not stored
 FN_FIX = ((0x13cdd, 0xe6, 0xaf), (0x13ce5, 0xaf, 0xe4))     # (offset, stock, community Fn/Ctrl fix)
 
 
@@ -108,9 +112,18 @@ def stock_from(path):
 
 
 # ------------------------------------------------------------------ patch files
+def trivial(b):
+    """fill bytes and plain counting tables: in every firmware, nobody's code"""
+    d = {(b[i + 1] - b[i]) & 255 for i in range(len(b) - 1)}
+    return len(set(b)) <= 2 or len(d) == 1
+
+
 def make(stock, target):
     if len(stock) != len(target):
         raise PatchError('size mismatch')
+    where = {}                                      # every MIN_COPY bytes of the stock image -> first place
+    for k in range(len(stock) - MIN_COPY, -1, -1):
+        where[stock[k:k + MIN_COPY]] = k
     runs, i, n = [], 0, len(stock)
     while i < n:
         if stock[i] == target[i]:
@@ -119,21 +132,59 @@ def make(stock, target):
         j = i
         while j < n and (stock[j] != target[j] or stock[j:j + 8] != target[j:j + 8]):
             j += 1                                  # short equal gaps stay inside the run
-        runs.append(struct.pack('<II', i, j - i) + target[i:j])
+        p = q = i                                   # p: start of the bytes not written yet
+        while q < j:
+            k = where.get(target[q:q + MIN_COPY]) if q + MIN_COPY <= j else None
+            if k is None or trivial(target[q:q + MIN_COPY]):
+                q += 1
+                continue
+            m = MIN_COPY
+            while q + m < j and k + m < n and stock[k + m] == target[q + m]:
+                m += 1
+            if q > p:
+                runs.append(struct.pack('<II', p, q - p) + target[p:q])
+            runs.append(struct.pack('<III', q, m | COPY, k))
+            p = q = q + m
+        if j > p:
+            runs.append(struct.pack('<II', p, j - p) + target[p:j])
         i = j
-    return b'QPF1' + bytes.fromhex(sha(stock)) + bytes.fromhex(sha(target)) + zlib.compress(b''.join(runs), 9)
+    return b'QPF2' + bytes.fromhex(sha(stock)) + bytes.fromhex(sha(target)) + zlib.compress(b''.join(runs), 9)
+
+
+def runs_of(patch):
+    """(offset, length, bytes or offset in the stock image) of every run"""
+    if patch[:4] not in (b'QPF1', b'QPF2'):
+        raise PatchError('not a Quill patch file')
+    try:
+        body, p = zlib.decompress(patch[68:]), 0
+    except zlib.error:
+        raise PatchError('yama dosyası bozuk / the patch file is damaged')
+    while p < len(body):
+        o, n = struct.unpack_from('<II', body, p)
+        if patch[:4] == b'QPF2' and n & COPY:
+            yield o, n & ~COPY, struct.unpack_from('<I', body, p + 8)[0]
+            p += 12
+        else:
+            yield o, n, body[p + 8:p + 8 + n]
+            p += 8 + n
+
+
+def check(stock, patch):
+    """pieces of the stock image stored in the patch: (offset, bytes), fill bytes and counting tables left out"""
+    have, bad = {stock[k:k + MIN_COPY] for k in range(len(stock) - MIN_COPY + 1)}, []
+    for o, n, what in runs_of(patch):
+        if isinstance(what, bytes):
+            bad += [(o + k, what[k:k + MIN_COPY]) for k in range(n - MIN_COPY + 1)
+                    if what[k:k + MIN_COPY] in have and not trivial(what[k:k + MIN_COPY])]
+    return bad
 
 
 def apply(stock, patch):
-    if patch[:4] != b'QPF1':
-        raise PatchError('not a Quill patch file')
+    runs, out = runs_of(patch), bytearray(stock)
     if patch[4:36].hex() != sha(stock):
         raise PatchError('yama bu stock için değil / patch is for another stock image')
-    body, out, p = zlib.decompress(patch[68:]), bytearray(stock), 0
-    while p < len(body):
-        o, n = struct.unpack_from('<II', body, p)
-        out[o:o + n] = body[p + 8:p + 8 + n]
-        p += 8 + n
+    for o, n, what in runs:
+        out[o:o + n] = what if isinstance(what, bytes) else stock[what:what + n]
     out = bytes(out)
     if sha(out) != patch[36:68].hex():
         raise PatchError('yamalı imaj doğrulanamadı / patched image does not verify')
@@ -141,7 +192,7 @@ def apply(stock, patch):
 
 
 def build():
-    """firmware/quill-f75-v76.bin from the saved stock image and the patch"""
+    """firmware/quill-f75-s16.bin from the saved stock image and the patch"""
     try:
         stock = open(STOCK_FILE, 'rb').read()
     except OSError:
@@ -165,6 +216,10 @@ def main():
             p = make(open(a[1], 'rb').read(), open(a[2], 'rb').read())
             open(a[3], 'wb').write(p)
             print('%s: %d bytes' % (a[3], len(p)))
+        elif a[:1] == ['check'] and len(a) == 2:
+            bad = check(open(STOCK_FILE, 'rb').read(), open(a[1], 'rb').read())
+            print('\n'.join('%#x %s' % (o, b.hex()) for o, b in bad[:40]) or 'no stock bytes in it')
+            return 1 if bad else 0
         else:
             print(__doc__)
             return 2

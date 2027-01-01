@@ -21,9 +21,11 @@
 typedef struct { uint32_t magic, writes, skips; uint32_t who[8]; uint16_t where[8]; uint8_t pos, pad[3]; } fwd_t;
 #define FW_DIAG ((fwd_t *)0x20006d00)
 #define FWD_MAGIC 0x46574431u
+static int lt_flashw(uint32_t page, const uint8_t *src, int off, int len, uint32_t who);   /* v104 lat, ui.c */
 void fx_flashw(uint32_t page, const uint8_t *src, int off, int len)
 {
     uint32_t who = (uint32_t)__builtin_return_address(0);
+    if (lt_flashw(page, src, off, len, who)) return;     /* v104 lat 5: held while typing */
     fwd_t *d = FW_DIAG;
     if (d->magic != FWD_MAGIC) { uint8_t *p = (uint8_t *)d; for (unsigned i = 0; i < sizeof *d; i++) p[i] = 0; d->magic = FWD_MAGIC; }
     const volatile uint8_t *cur = (const volatile uint8_t *)(page + (uint32_t)off);
@@ -677,7 +679,8 @@ static void usb_modes(void);                    /* v41, below */
 static void usb_custom(void);
 static void perf_report(volatile uint8_t *o);   /* ui.c */
 static void set_scan_k(int k);                  /* ui.c */
-static void lat_report(volatile uint8_t *o, int reset);    /* ui.c */
+static void lat_report(volatile uint8_t *o, int reset, int e2e);    /* ui.c */
+static void lat_arm(void);                       /* r4, ui.c */
 static void lat_key(int press);                 /* ui.c */
 static void prof_report(volatile uint8_t *o);   /* ui.c */
 void set_fastscan(int fast, int settle, int verify);   /* ui.c */
@@ -708,6 +711,7 @@ static void usb_report(volatile uint8_t *o, int sw, int reset);   /* v52, ui.c *
 static void cpu_report(volatile uint8_t *o, int reset);   /* v55, ui.c */
 static void music_cmd(volatile uint8_t *pk);   /* v61, mus.c */
 static void hx_cmd(volatile uint8_t *pk);      /* v66, hx.c */
+static void rs_cmd(volatile uint8_t *pk);      /* v78, ui.c */
 int fx_usbcmd(uint8_t cmd, uint16_t arg)
 {
     if (cmd == 0xE5) { music_cmd(USBPKT); return 1; }
@@ -728,6 +732,28 @@ int fx_usbcmd(uint8_t cmd, uint16_t arg)
         USBPKT[8] = 'C'; USBPKT[9] = 'L';
         return 1;
     }
+    if (cmd == 0xDE) {                                   /* v77: can this chip run code from RAM? (only on request, never at boot) */
+        /* 04 DE A7 X: writes "movs r0, #X; bx lr" at 0x20007f00 (free top of RAM, above every struct and far from
+           the stack at 0x20002d60), calls it and replies 'R' 'X' X result. A chip that cannot fetch instructions
+           from SRAM faults here: the keyboard stops until it is replugged and then boots normally. */
+        if (USBPKT[4] != 0xA7 && USBPKT[4] != 0x00) { rs_cmd(USBPKT); return 1; }   /* v78: A8/A9/A0/AA */
+        uint8_t x = USBPKT[5];
+        int armed = USBPKT[4] == 0xA7;
+        USBPKT[4] = USBPKT[5] = 0;                       /* a re-run of this packet does nothing */
+        for (int i = 8; i < 64; i++) USBPKT[i] = 0;
+        USBPKT[8] = 'R'; USBPKT[9] = 'X'; USBPKT[10] = x;
+        if (armed) {
+            volatile uint16_t *code = (volatile uint16_t *)0x20007f00;
+            code[0] = (uint16_t)(0x2000 | x);            /* movs r0, #x */
+            code[1] = 0x4770;                            /* bx lr */
+            __asm volatile("dsb\n\tisb" ::: "memory");
+            uint32_t r = ((uint32_t (*)(void))(0x20007f00u | 1))();
+            USBPKT[11] = (uint8_t)r;
+            USBPKT[12] = 1;                              /* ran */
+            code[0] = code[1] = 0;
+        }
+        return 1;
+    }
     if (cmd == 0xE4) { usb_modes(); return 1; }
     if (cmd == 0xE3) { usb_custom(); return 1; }
     if (cmd == 0xEF || cmd == 0xEC || cmd == 0xE6) {   /* v35: reads; byte 4 = A5 resets (cleared, so a re-run only reads) */
@@ -735,11 +761,11 @@ int fx_usbcmd(uint8_t cmd, uint16_t arg)
         for (int i = 8; i < 64; i++) USBPKT[i] = 0;
         if (cmd == 0xEF && USBPKT[5]) { peak_thr(USBPKT[5] * 10); USBPKT[5] = 0; }   /* v42: threshold, 10 us units */
         if (cmd == 0xEF) peak_report(USBPKT + 8, reset);
-        else if (cmd == 0xEC) lat_report(USBPKT + 8, reset);
+        else if (cmd == 0xEC) { if (USBPKT[6] == 0xA7) lat_arm(); int e2e = USBPKT[7] == 0xE2; USBPKT[6] = USBPKT[7] = 0; lat_report(USBPKT + 8, reset, e2e); }   /* r4: A7 = measure 20 s; r5: E2 */
         else wait_report(USBPKT + 8, reset);
         USBPKT[4] = 0; return 1;
     }
-    if (cmd == 0xEE) { set_fastscan(USBPKT[4], USBPKT[5], USBPKT[6]); USBPKT[5] = USBPKT[6] = 0; for (int i = 8; i < 64; i++) USBPKT[i] = 0; lat_report(USBPKT + 8, 0); USBPKT[4] = 0; return 1; }
+    if (cmd == 0xEE) { set_fastscan(USBPKT[4], USBPKT[5], USBPKT[6]); USBPKT[5] = USBPKT[6] = 0; for (int i = 8; i < 64; i++) USBPKT[i] = 0; lat_report(USBPKT + 8, 0, 0); USBPKT[4] = 0; return 1; }
     if (cmd == 0xED) { for (int i = 8; i < 64; i++) USBPKT[i] = 0; prof_report(USBPKT + 8); USBPKT[4] = 0; return 1; }
     if (cmd == 0xEB) { set_scan_k(USBPKT[4]); for (int i = 8; i < 64; i++) USBPKT[i] = 0; perf_report(USBPKT + 8); USBPKT[4] = 0; return 1; }
     if (cmd == 0xEA) { for (int i = 8; i < 64; i++) USBPKT[i] = 0; perf_report(USBPKT + 8); USBPKT[4] = 0; return 1; }
@@ -787,8 +813,10 @@ static void fx_service(void);
 #define BC_SAMPLES 24000u                                /* ~2 s at ~85 us a sample */
 #define BC_NEED    600u                                  /* ~50 ms held */
 static void bc_wait(uint32_t n) { __asm volatile(".syntax unified\n1: subs %0, %0, #1\n\tbhi 1b\n\t.syntax divided" : "+l"(n) :: "cc"); }
+void fx_rs_boot(void);                           /* v78, ui.c: RAM scanner off on every reset */
 void fx_bootcheck(void)
 {
+    fx_rs_boot();
     volatile uint32_t *ga = (volatile uint32_t *)0x40044000, *gb = (volatile uint32_t *)0x40046000;
     volatile uint32_t *gc = (volatile uint32_t *)0x40048000;
     uint32_t sa = ga[0] & 0xf0u, sc = gc[0] & 0x43ffu, mc = gc[1];
@@ -943,10 +971,14 @@ static void smooth(void)
 #define WANT_MODE (UI->want_mode)            /* v43: in the zeroed UI struct (was uninitialised RAM) */
 static void set_mode_now(int m)
 {
+    /* v105e-p8b: keep the brightness and speed the user set. 0x7004 / 0x7005 is the factory page (4, 3): every mode
+       picked from the computer went back to brightness 4, speed 3. The saved ones are in page 0x8000, but the RAM
+       values are newer still (the lighting save waits while typing), so take those. */
+    uint8_t br = *(volatile uint8_t *)0x20000161, sp = *(volatile uint8_t *)0x20000163;
     S[2] = (uint8_t)m;
     ((void (*)(void))(0xfe2c | 1))();
-    *(volatile uint8_t *)0x20000161 = *(const volatile uint8_t *)0x7004;
-    *(volatile uint8_t *)0x20000163 = *(const volatile uint8_t *)0x7005;
+    *(volatile uint8_t *)0x20000161 = br <= 5 ? br : *(const volatile uint8_t *)0x8004;
+    *(volatile uint8_t *)0x20000163 = sp <= 5 ? sp : *(const volatile uint8_t *)0x8005;
     ((void (*)(void))(0xb000 | 1))();
     S[4] = 1; *(volatile uint8_t *)0x20000165 = 0; *(volatile uint8_t *)0x2000015f = 0;
     ((void (*)(void))(0xd98e | 1))();
@@ -1108,13 +1140,40 @@ static int fx_draw_body(void)
 }
 
 /* key event hook: called instead of stock 0x362a, then chains to it */
-void fx_key(void)
+/* p8y: fx_key timing at 0x200045b0: [0] n, [1] start->before 0x362a, [2] 0x362a, [3] after it, [4] max 0x362a,
+   [5] t end (for fx_after_key), [6] end -> report built, [7] n of [6] */
+#define KT ((volatile uint32_t *)0x200045b0)
+static uint32_t now_us(void);
+int fx_key_defer(void);                                 /* r3, ui.c */
+void fx_key_rest(void)                                   /* r3: fx_key's work for a non-SOCD key, run after the report */
 {
     lat_key(EV[9]);
-    usb_mark();
     uint8_t k = EV[5];
     ensure_state();
-    if (EV[9]) {
+    if (EV[9] && (*(volatile uint32_t *)0x20004700 == 0x4C4E3035u || *(volatile uint8_t *)(0x200001f4 + 0xa) == 0)) {
+        if (ST->presses < NBOLT) ST->presses++;
+    } else if (EV[9]) {
+        if (ST->presses < NBOLT) ST->presses++;
+        uint8_t led = T2[T1[k * 2] * 8 + T1[k * 2 + 1]];
+        if (led < NLED && led != 20) {
+            int j = ST->rip_next++ & (NRIP - 1);
+            ST->rip[j].led = led; ST->rip[j].age = 0; ST->rip[j].live = 1; ST->rip[j].hue = (uint8_t)(ST->t >> 10);
+            ST->heat[led] = qadd8(ST->heat[led], 28);
+        }
+    }
+    ((void (*)(void))(0x362a | 1))();
+    fx_key_end();
+}
+void fx_key(void)
+{
+    if (fx_key_defer()) return;                          /* r3: report first, this later (fx_after_key) */
+    lat_key(EV[9]);                                       /* r2: usb_mark dropped (t_ev only fed 04 E1 diagnostics) */
+    uint8_t k = EV[5];
+    ensure_state();
+    /* p9s: the ripple / heat only light LEDs: none at 16 kHz (lean tick: LEDs dark) or at brightness 0 */
+    if (EV[9] && (*(volatile uint32_t *)0x20004700 == 0x4C4E3035u || *(volatile uint8_t *)(0x200001f4 + 0xa) == 0)) {
+        if (ST->presses < NBOLT) ST->presses++;
+    } else if (EV[9]) {
         if (ST->presses < NBOLT) ST->presses++;
         uint8_t led = T2[T1[k * 2] * 8 + T1[k * 2 + 1]];
         if (led < NLED && led != 20) {
@@ -1125,6 +1184,13 @@ void fx_key(void)
     }
     if (socd_pre()) return;
     ((void (*)(void))(0x362a | 1))();
+    {   /* p9n: an injected test key reports HID 0x01 (ErrorRollOver: the host keeps no key for it) */
+        volatile uint32_t *ij = (volatile uint32_t *)0x200046a0u;
+        if (ij[7] == 0x41524d31u && k == ij[4] * 8 + (31 - __builtin_clz(ij[5] | 1))) {
+            EV[6] = 1;
+            if (!EV[9] && !ij[0] && !ij[6]) ij[7] = 0;   /* p9q: the last release went through: test mode off */
+        }
+    }
     socd_post();
     fx_key_end();
 }

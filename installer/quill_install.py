@@ -8,7 +8,7 @@
 
 The repository carries no AULA code. The stock image comes from AULA's own Windows firmware updater for the
 F75 Max: the first run takes it with --from, checks it and keeps it as firmware/stock-v1.10.bin; the Quill image is
-then built from it and firmware/quill-f75-v76.qpatch (only Quill's own bytes). See installer/fwpatch.py.
+then built from it and firmware/quill-f75-s16.qpatch (only Quill's own bytes). See installer/fwpatch.py.
 
 The keyboard must be on the USB cable, with the connection switch on the cable position.
 Emergency mode needs pyusb (pip install pyusb); everything else only needs Python 3.
@@ -20,7 +20,7 @@ import fwpatch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.join(HERE, '..', 'firmware')
-QUILL = ('quill-f75-v76.bin', '9587eb0289ef56cc4f8772245afa507db432f962cee0537fa8e831e0f6d03578')
+QUILL = ('quill-f75-s16.bin', 'bc361c673eee971869b5eaae27f994c284b4bc81ad067cc8683d42600a4a750a')
 STOCK = ('stock-v1.10.bin', 'a7d458754f3cc3aed7c8956f854148e081bc63f524da230a8ea8d3b3b3a4b5e9')
 STOCK_SUM = 0xb9d0                       # flash checksum of stock v1.10 as the ROM reports it
 
@@ -384,7 +384,8 @@ def main():
     if wait_keypress(120):
         say('\nTAMAM / DONE: %s çalışıyor / is running.' % what)
         if not a.stock:
-            say('Ekran menüsü, müzik ve diğer özellikler için: README.md (aulad, gui/quill_gui.py)')
+            say('Ekran menüsü, müzik ve diğer özellikler için: README.md (aulad, quill)')
+            say('En düşük gecikme: Ayarlar > Tarama > 16 kHz ve kmod/ / lowest latency: Settings > Scan > 16 kHz, and kmod/')
         return
     if a.stock:
         die('tuş basışı gelmedi. docs/KURTARMA.md / no key press came; see docs/KURTARMA.md')

@@ -31,16 +31,18 @@ static void mu_init(void)
     for (unsigned i = 0; i < sizeof(mu_t); i++) p[i] = 0;
     MU->magic = MU_MAGIC;
 }
-/* v65: Settings > Music on/off, saved at 0x9069 (0xD0 = off, anything else = on, so a fresh image starts on).
-   Off: no music page in the knob ring, no F-key bar; 04 E5 still stores the data (shown at once when turned on)
-   and its reply tells the host (byte 10 = 2, byte 11 = on) so it leaves the backlight colour alone. */
+/* v105e fbar: music is always on (no switch). The byte at 0x9069 that was Settings > Music (v65) is now
+   Settings > F-key song: 0xD2 = no song progress on Esc, F1..F12, anything else = shown (a fresh image starts on).
+   0xD2, not the old music-off 0xD0, so a keyboard that had music switched off still shows the F-key song.
+   The bar shows when the host asks for it (04 E5 sub 0x11 flag 2) and this switch is on.
+   04 E5 reply: byte 10 = 3, byte 11 = 1 (music on: the host may colour the backlight), byte 12 = F-key song. */
 #define SAVED_MUS (*(const volatile uint8_t *)0x9069)
-static int mus_enabled(void) { return SAVED_MUS != 0xD0; }
-static void set_mus(int on)
+static int mus_enabled(void) { return 1; }
+static int fbar_enabled(void) { return SAVED_MUS != 0xD2; }
+static void set_mus(int on)                       /* v105e: the F-key song switch (name kept for hx.c) */
 {
-    uint8_t b = on ? 0xD1 : 0xD0;
+    uint8_t b = on ? 0xD1 : 0xD2;
     if (SAVED_MUS != b) fx_flashw(0x9000, &b, 0x69, 1);
-    if (!on && mu_ok()) MU->mpage = 0;
     UI->dirty = D_ALL;
 }
 static int music_on(void) { return mu_ok() && mus_enabled() && MU->on && now_us() - MU->t_upd < 20000000u; }
@@ -90,7 +92,7 @@ static void music_cmd(volatile uint8_t *pk)
         MU->on = 0;
     }
     for (int i = 4; i < 64; i++) pk[i] = 0;
-    pk[8] = 'M'; pk[9] = 'U'; pk[10] = 2; pk[11] = (uint8_t)mus_enabled();
+    pk[8] = 'M'; pk[9] = 'U'; pk[10] = 3; pk[11] = 1; pk[12] = (uint8_t)fbar_enabled();   /* v105e */
 }
 
 /* called once a main loop from display_body: what needs drawing again */
@@ -188,7 +190,7 @@ static void mus_leds(volatile uint8_t *r, volatile uint8_t *g, volatile uint8_t 
         for (int i = 0; i < n; i++) { r[i] = (uint8_t)lv; g[i] = 0; bl[i] = 0; m[i] = 255; }
         return;
     }
-    if (!music_on() || !(MU->flags & 2) || !MU->dur_s) return;
+    if (!music_on() || !(MU->flags & 2) || !MU->dur_s || !fbar_enabled()) return;   /* v105e: F-key song switch */
     uint32_t u = mus_pos_ds() * 3328u / ((uint32_t)MU->dur_s * 10u);     /* v63: 0..3328 = 13 keys (Esc, F1..F12) x 256 */
     uint8_t ar = MU->acc[0], ag = MU->acc[1], ab = MU->acc[2];
     if (ar < 40 && ag < 40 && ab < 40) { ar = 110; ag = 231; ab = 183; }
@@ -213,11 +215,12 @@ static void kbtn_tick(void)                                /* every scan pass (f
 {
     if (!mu_ok()) return;
     uint32_t t = now_us();
-    if (MU->kdown && !MU->kfired && t - MU->kt >= KLOCK_US) {
+    if (MU->kdown && !MU->kfired && t - MU->kt >= KLOCK_US && (MU->klock || !gm_page())) {   /* r8: no lock from the game page */
         MU->kfired = 1; MU->klock = (uint8_t)!MU->klock;
         UI->dirty |= D_ALL;
     }
-    if (MU->krel && t - MU->krel_t >= 40000u) { MU->krel = 0; emit_raw(KNOB_COL, 0, KNOB_BIT); }   /* the delayed release */
+    if (MU->krel && t - MU->krel_t >= 40000u && !(*(volatile uint8_t *)0x20000061 == 1 && t - MU->krel_t < 500000u)) {   /* s10: not before the press has gone out */
+        MU->krel = 0; emit_raw(KNOB_COL, 0, KNOB_BIT); }   /* the delayed release */
 }
 /* filters one column's changes; returns the bits that still go to stock */
 static uint8_t key_gate(int c, uint8_t v, uint8_t ch)
@@ -228,7 +231,12 @@ static uint8_t key_gate(int c, uint8_t v, uint8_t ch)
         if (v & KNOB_BIT) { MU->kdown = 1; MU->kfired = 0; MU->kt = now_us(); }
         else if (MU->kdown) {
             MU->kdown = 0;
-            if (!MU->kfired && !MU->klock && !MU->krel) {      /* short press: send press now, release in 40 ms */
+            if (!MU->kfired && !MU->klock && gm_page() && !(*(volatile uint8_t *)(0x2000138d + 11) & 0x20)) {
+                /* r8: on the game page the knob is the start button, also in volume mode (0x2000004e = 0, stock would send
+                   mute): the menu event goes straight into the ring, as Fn + Enter does */
+                *(volatile uint16_t *)0x20000074 = 0;
+                ((void (*)(int))(0x107a8 | 1))(12);
+            } else if (!MU->kfired && !MU->klock && !MU->krel) {      /* short press: send press now, release in 40 ms */
                 emit_raw(KNOB_COL, KNOB_BIT, KNOB_BIT);
                 MU->krel = 1; MU->krel_t = now_us();
             }
@@ -236,6 +244,11 @@ static uint8_t key_gate(int c, uint8_t v, uint8_t ch)
     }
     uint8_t press = (uint8_t)(ch & v), rel = (uint8_t)(ch & ~v);
     if (MU->klock) { MU->sup[c] |= press; ch &= (uint8_t)~press; }      /* locked: no new presses */
+    if ((ch & v) && gm_playing()) {                                     /* r7: reflex game: presses go to the game only */
+        uint8_t gp = (uint8_t)(ch & v);
+        MU->sup[c] |= gp; ch &= (uint8_t)~gp;
+        for (int b = 0; b < 8; b++) if (gp >> b & 1) gm_key(c * 8 + b);
+    }
     uint8_t s = (uint8_t)(rel & MU->sup[c]);                            /* releases of dropped presses */
     if (s) { MU->sup[c] &= (uint8_t)~s; ch &= (uint8_t)~s; }
     /* v62: Fn + arrows = knob turn (left/up 9, right/down 8), Fn + Enter = knob press; the keys go nowhere else */
