@@ -199,18 +199,19 @@ Bu klavyede ölçülen değerler, kabloda, **tuşun kontağı kapandığı andan
 | **Quill s16, 16 kHz tarama, 8 kHz USB (`kmod/`)** | **~0,13 ms** |
 | Quill s16, 16 kHz tarama, modülsüz (1000 Hz USB) | ~0,6 ms (hesap) |
 
-Quill'in 0,13 ms'si dört parçadan oluşur (ışıklar ve ekran açık, 201 gerçek tuş basışı, 2027-01-01):
+Quill'in 0,13 ms'si dört parçadan oluşur (yayındaki bu sürüm, ışıklar ve ekran açık, 284 gerçek tuş basışı, 2027-01-01):
 
 | Adım | Ortalama | Nereden |
 |---|---|---|
 | Sıradaki taramayı bekleme (62,5 µs'lik turun yarısı) | 31 µs | hesap |
 | Taramanın başından zaman damgasına | 7 µs | simülatör |
-| Zaman damgasından rapor USB donanımına yazılana kadar | 14 µs | klavyenin saati |
-| Bilgisayar raporu alıp onaylayana (ACK) kadar | 79 µs | klavyenin saati |
+| Zaman damgasından rapor USB donanımına yazılana kadar | 13 µs | klavyenin saati |
+| Bilgisayar raporu alıp onaylayana (ACK) kadar | 80 µs | klavyenin saati |
 
-Klavyenin kendi ölçtüğü kısım (son iki satır) ortalama 93, en kısa 24, en uzun 266 µs. Stock'un 14,6 ms'si de aynı
-klavyede, stock yazılıma yalnızca ölçüm eklenerek bulundu: klavyenin içinde ortalama 12,7 ms (181 basış, 11,3–23,8),
-üstüne ~1,4 ms tarama beklemesi ve ~0,5 ms USB.
+Klavyenin kendi ölçtüğü kısım (son iki satır) ortalama 93, en kısa 24, en uzun 231 µs. Aynı gün, tarama kodu aynı olan
+bir önceki derlemeyle 201 basışta da ortalama 93 çıktı (en uzun 266). Stock'un 14,6 ms'si de aynı klavyede, stock
+yazılıma yalnızca ölçüm eklenerek bulundu: klavyenin içinde ortalama 12,7 ms (181 basış, 11,3–23,8), üstüne ~1,4 ms
+tarama beklemesi ve ~0,5 ms USB.
 
 **Sayılar bağımsız bir cihazla doğrulanmadı.** Süreyi klavye kendi saatiyle ölçer: başlangıç, basışın ilk görüldüğü
 taramanın zaman damgası; bitiş, `0x81` uç noktasındaki raporu bilgisayarın onaylamasıyla gelen USB kesmesi.
@@ -294,6 +295,5 @@ AULA, AULA'nın ticari markasıdır. Bu proje AULA ile bağlantılı değildir v
 - Her flaşta klavyenin ayar sayfası (bağlantı seçimi ve refleks oyununun rekoru dahil) varsayılana döner.
 - 4 ve 8 kHz taramada, bilgisayar bir raporu henüz almadan basılan ikinci tuş bazen ana döngüyü bekler
   (simülatörde 8–60 ms). 16 kHz'de bu yoktur.
-- Bu sürüm Inter fontuyla derlendi ve simülatörde denendi. Gerçek klavyede denenen, yazı tipi ve bağlantının varsayılan
-  ayarı dışında aynı olan derlemedir; tuş tarama kodu ikisinde bayt bayt aynıdır.
+- Şimdiye kadar yalnızca bir klavyede denendi.
 - Bluetooth yolu ayrıca test edilmedi.

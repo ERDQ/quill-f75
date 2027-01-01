@@ -32,16 +32,17 @@ Measured on this keyboard, on the cable, **from the moment the switch contact cl
 | **Quill s16, 16 kHz scan, 8 kHz USB (`kmod/`)** | **~0.13 ms** |
 | Quill s16, 16 kHz scan, no module (1000 Hz USB) | ~0.6 ms (calculated) |
 
-Where the 0.13 ms goes (lights and screen on, 201 real key presses, 2027-01-01):
+Where the 0.13 ms goes (this published build, lights and screen on, 284 real key presses, 2027-01-01):
 
 | Step | Average | Source |
 |---|---|---|
 | Waiting for the next scan (half of a 62.5 µs pass) | 31 µs | calculated |
 | Start of the scan to its time stamp | 7 µs | simulator |
-| Time stamp until the report is in the USB hardware | 14 µs | keyboard's clock |
-| Until the PC has taken and acknowledged it | 79 µs | keyboard's clock |
+| Time stamp until the report is in the USB hardware | 13 µs | keyboard's clock |
+| Until the PC has taken and acknowledged it | 80 µs | keyboard's clock |
 
-The part the keyboard measures itself (the last two rows) is 93 µs on average, 24 at best, 266 at worst. The stock
+The part the keyboard measures itself (the last two rows) is 93 µs on average, 24 at best, 231 at worst. A run of 201
+presses on the same day with the build before it (same scan code) gave the same average, 266 at worst. The stock
 figure comes from the same keyboard running the stock firmware with only a measurement added: 12.7 ms inside the
 keyboard (181 presses, 11.3 to 23.8), plus about 1.4 ms waiting for the scan and 0.5 ms for USB.
 
@@ -114,8 +115,7 @@ AULA's own Windows updater, checks its sha256 and applies the patch.
 - Linux only. The low figure needs the cable, the 16 kHz scan and the kernel module. 2.4 GHz and Bluetooth are slower.
 - At 4 and 8 kHz scan, a second key pressed before the PC has taken the last report can wait for the main loop
   (8 to 60 ms in the simulator). This does not happen at 16 kHz.
-- This build uses the Inter font and was tested in a simulator. The build that runs on our real keyboard is the same
-  except for the font and the default connection setting; the key scan code is byte for byte identical.
+- So far it has run on one keyboard only.
 
 ## License
 
